@@ -24,6 +24,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use chrono::{DateTime, Datelike, Local, Utc};
 use clap::{Parser, Subcommand};
+use postino_core::engine::MessageSourceResult;
 use postino_core::{
     AccountAdd, AccountRemove, AccountRequest, AccountSignature, AccountTest, AccountUpdate, AccountView, AccountsList, Address, AppInfo,
     AttachmentGet, CredentialVault, DraftAttachmentResult, DraftSave, DryRunResult, Engine, FolderExportMbox, FolderImportMbox, FoldersList,
@@ -113,6 +114,11 @@ enum DraftCommand {
     /// Queue an existing draft for real SMTP submission. This is now the same as `postino send
     /// --draft <id>`; the local-only move is gone.
     Send { id: String },
+    /// Run local anti-spam and deliverability checks on a draft. Read-only.
+    Check {
+        /// Draft id returned by `postino draft save`.
+        draft: String,
+    },
     /// Attach one local file to a draft. The path is read locally; the operation receives bytes.
     Attach {
         /// Draft id returned by `postino draft save`.
@@ -712,6 +718,8 @@ enum Command {
         #[arg(long)]
         mark_read: bool,
     },
+    /// Show the raw RFC 5322 source of one message (or the reconstructed headers and body).
+    Source { id: String },
     /// Show the List-Unsubscribe choices captured for one message.
     Unsubscribe {
         id: String,
@@ -1779,6 +1787,7 @@ fn command_reads_only(command: &Command) -> bool {
         Command::Folders { .. } | Command::Messages { .. } | Command::Search { .. } | Command::SearchStatus => true,
         Command::Attachment { .. } => true,
         Command::Read { mark_read, .. } => !mark_read,
+        Command::Source { .. } => true,
         Command::Unsubscribe { .. } => true,
         Command::Export { .. } | Command::ExportMbox { .. } => true,
         Command::Import { .. } | Command::ImportMbox { .. } => false,
@@ -1853,6 +1862,7 @@ fn run_with_input<B: CliBackend>(cli: Cli, engine: &mut B, input: &mut dyn BufRe
             | Command::Folders { .. }
             | Command::Messages { .. }
             | Command::Read { .. }
+            | Command::Source { .. }
             | Command::Unsubscribe { .. }
             | Command::Import { .. }
             | Command::Export { .. }
@@ -2291,6 +2301,14 @@ fn run_with_input<B: CliBackend>(cli: Cli, engine: &mut B, input: &mut dyn BufRe
                 }
             }
         }
+        Command::Source { id } => {
+            let result: MessageSourceResult = decode(call(engine, "message_source", json!({ "id": id }))?)?;
+            if json_output {
+                print_json(&result)?;
+            } else {
+                say(result.source)?;
+            }
+        }
         Command::Unsubscribe { id, account } => {
             let info: UnsubscribeInfo = decode(call(engine, "message_unsubscribe", json!({ "id": id, "account": account }))?)?;
             if json_output {
@@ -2543,6 +2561,20 @@ fn run_with_input<B: CliBackend>(cli: Cli, engine: &mut B, input: &mut dyn BufRe
                 }
             }
             DraftCommand::Send { id } => send_now(engine, &id, None, &PgpSendOptions::default(), json_output)?,
+            DraftCommand::Check { draft } => {
+                let result: postino_core::ops::DraftDeliverabilityReport = decode(call(engine, "draft_check", json!({ "draft": draft }))?)?;
+                if json_output {
+                    print_json(&result)?;
+                } else if result.ok {
+                    say(format!("Bozza {}: nessun avviso di consegna.", result.draft_id))?;
+                } else {
+                    let mut text = format!("Bozza {}: {} avvisi di consegna.\n", result.draft_id, result.warnings.len());
+                    for warning in &result.warnings {
+                        text.push_str(&format!("  [{}] {}: {}\n", warning.severity, warning.code, warning.message));
+                    }
+                    say(text)?;
+                }
+            }
             DraftCommand::Attach { id, path } => {
                 let attachment = read_cli_attachment(&path)?;
                 let result: DraftAttachmentResult = decode(call(
@@ -4206,6 +4238,26 @@ mod tests {
     }
 
     #[test]
+    fn cli_draft_check_runs_the_registry_operation() {
+        let mut engine = Engine::demo();
+        let saved = call(
+            &mut engine,
+            "draft_save",
+            json!({
+                "to": [{ "name": "Ada", "email": "ada@example.com" }],
+                "subject": "PREVENTIVO URGENTE",
+                "body_text": "Dettagli su bit.ly/xyz."
+            }),
+        )
+        .expect("draft");
+        let id = saved["draft"]["summary"]["id"].as_str().expect("draft id").to_owned();
+        run(cli(Command::Draft { command: DraftCommand::Check { draft: id } }), &mut engine).expect("draft check");
+        let error =
+            run(cli(Command::Draft { command: DraftCommand::Check { draft: "missing".to_owned() } }), &mut engine).expect_err("unknown draft");
+        assert!(error.to_string().contains("unknown message"), "{error}");
+    }
+
+    #[test]
     fn cli_run_args_reach_the_draft_and_dry_run_operations() {
         let mut engine = Engine::demo();
         let args = parse_run_args(
@@ -4714,6 +4766,16 @@ mod tests {
 
     fn cli(command: Command) -> Cli {
         Cli { demo: true, store: None, json: true, in_process: false, command }
+    }
+
+    #[test]
+    fn cli_source_prints_the_demo_message_source() {
+        let mut engine = Engine::demo();
+        run(cli(Command::Source { id: "msg_001".to_owned() }), &mut engine).expect("source json");
+        let plain = Cli { demo: true, store: None, json: false, in_process: false, command: Command::Source { id: "msg_001".to_owned() } };
+        run(plain, &mut engine).expect("source plain");
+        let error = run(cli(Command::Source { id: "missing".to_owned() }), &mut engine).expect_err("unknown id");
+        assert!(format!("{error:#}").contains("unknown message"), "{error:#}");
     }
 
     #[test]

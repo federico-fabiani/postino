@@ -113,15 +113,23 @@ pub fn op_defs() -> Vec<OpDef> {
         def!(
             "message_export",
             "Export a message",
-            "Return one message as RFC 5322 bytes, base64-encoded, at most 10 MiB. A PGP signed/encrypted row with retained v9 raw bytes is exact; any other row is rebuilt from stored headers, threading references, sanitized body and attachments, so its wire encoding is valid but not byte-identical to the original. Read-only and offline; `postino export` writes the same bytes to a file without overwriting unless `--force`.",
+            "Return one message as RFC 5322 bytes, base64-encoded, at most 10 MiB. A PGP signed/encrypted row with retained v9 raw bytes is exact; any other row is rebuilt from stored headers, threading references, stored body and attachments, so its wire encoding is valid but not byte-identical to the original. Read-only and offline; `postino export` writes the same bytes to a file without overwriting unless `--force`.",
             MessageExportArgs,
+            true,
+            false
+        ),
+        def!(
+            "message_source",
+            "Show message source",
+            "Return the raw RFC 5322 source of a message (exact retained bytes when available, otherwise reconstructed headers and body, capped at 512 KiB). Read-only.",
+            MessageSourceArgs,
             true,
             false
         ),
         def!(
             "message_import",
             "Import a message",
-            "Import one `.eml` file (RFC 5322 bytes, base64, at most 10 MiB) into a per-account local `Import` folder. The same MIME sanitizer and attachment limits as a server fetch apply, bodies are indexed and PGP raw bytes are retained; the copy is marked read so imports do not inflate the unread count. A matching Message-ID never moves cached mail: the import is a separate local copy. Returns the stored message and bounded MIME warnings.",
+            "Import one `.eml` file (RFC 5322 bytes, base64, at most 10 MiB) into a per-account local `Import` folder. The same MIME parse and attachment limits as a server fetch apply, bodies are indexed and PGP raw bytes are retained; the copy is marked read so imports do not inflate the unread count. A matching Message-ID never moves cached mail: the import is a separate local copy. Returns the stored message and bounded MIME warnings.",
             MessageImportArgs,
             false,
             false
@@ -129,7 +137,7 @@ pub fn op_defs() -> Vec<OpDef> {
         def!(
             "folder_export_mbox",
             "Export a folder as mbox",
-            "Export one folder as one mbox file, base64-encoded, at most 10 MiB and 2000 messages. Each message is separated by a `From - <date>` line and body lines that look like a separator are quoted; messages with retained v9 raw bytes stay exact, the others are rebuilt from stored headers, sanitized bodies and attachments. Rows that cannot be rebuilt are reported in `skipped` with bounded warnings instead of aborting the folder; a folder with nothing exportable is an error. The folder is selected by id or a unique exact name. Read-only and offline; `postino export-mbox` writes the same bytes and never overwrites unless `--force`.",
+            "Export one folder as one mbox file, base64-encoded, at most 10 MiB and 2000 messages. Each message is separated by a `From - <date>` line and body lines that look like a separator are quoted; messages with retained v9 raw bytes stay exact, the others are rebuilt from stored headers, stored bodies and attachments. Rows that cannot be rebuilt are reported in `skipped` with bounded warnings instead of aborting the folder; a folder with nothing exportable is an error. The folder is selected by id or a unique exact name. Read-only and offline; `postino export-mbox` writes the same bytes and never overwrites unless `--force`.",
             FolderExportMboxArgs,
             true,
             false
@@ -137,7 +145,7 @@ pub fn op_defs() -> Vec<OpDef> {
         def!(
             "folder_import_mbox",
             "Import an mbox folder",
-            "Import one mbox file (standard base64, at most 10 MiB, at most 2000 messages) into a local folder named by `folder` (default `Import`). This is the format Thunderbird's folder export produces. Every message runs through the ordinary MIME sanitizer and attachment bounds; mboxrd `>From` quoting is removed and a `From ` prose line is not mistaken for a separator. A damaged separator or missing first boundary refuses the whole file before anything is created; a per-message ingest failure is counted in `skipped` instead of aborting the archive, and a duplicate Message-ID never moves cached mail. The folder is local, so a later sync cannot delete its synthetic UIDs. Returns the folder, counts and at most 20 warnings.",
+            "Import one mbox file (standard base64, at most 10 MiB, at most 2000 messages) into a local folder named by `folder` (default `Import`). This is the format Thunderbird's folder export produces. Every message runs through the ordinary MIME parse and attachment bounds; mboxrd `>From` quoting is removed and a `From ` prose line is not mistaken for a separator. A damaged separator or missing first boundary refuses the whole file before anything is created; a per-message ingest failure is counted in `skipped` instead of aborting the archive, and a duplicate Message-ID never moves cached mail. The folder is local, so a later sync cannot delete its synthetic UIDs. Returns the folder, counts and at most 20 warnings.",
             FolderImportMboxArgs,
             false,
             false
@@ -244,6 +252,14 @@ pub fn op_defs() -> Vec<OpDef> {
             "Resolve one `uncertain` row as delivered without contacting the server, with `confirm: true`. This records the user's decision and moves the local draft to Sent; it never submits again and never proves delivery.",
             OutboxMarkSentArgs,
             false,
+            false
+        ),
+        def!(
+            "draft_check",
+            "Check draft deliverability",
+            "Run local anti-spam and deliverability checks on a draft (empty or all-caps subject, image-only body, shortened URLs, link domain mismatch, excessive visible recipients, oversized HTML). Read-only.",
+            DraftCheckRequest,
+            true,
             false
         ),
         def!(
@@ -466,7 +482,7 @@ pub fn op_defs() -> Vec<OpDef> {
         def!(
             "message_pgp_decrypt",
             "Decrypt a PGP/MIME message",
-            "Sensitive: decrypt one retained PGP/MIME message with a per-use passphrase and return the plaintext body without storing it. The output is re-parsed under the normal MIME bounds and HTML is sanitized; it never overwrites `body_text`/`body_html` and never enters the search index. States: `decrypted`, `locked`, `wrong_passphrase`, `no_key`, `unknown` and `not_stored` for pre-v9 rows. The passphrase must come from stdin or a no-echo prompt, is zeroised after use and is never accepted on argv, in the environment or in logs. MCP never lists or dispatches this operation.",
+            "Sensitive: decrypt one retained PGP/MIME message with a per-use passphrase and return the plaintext body without storing it. The output is re-parsed under the normal MIME bounds and HTML is returned as it arrived; it never overwrites `body_text`/`body_html` and never enters the search index. States: `decrypted`, `locked`, `wrong_passphrase`, `no_key`, `unknown` and `not_stored` for pre-v9 rows. The passphrase must come from stdin or a no-echo prompt, is zeroised after use and is never accepted on argv, in the environment or in logs. MCP never lists or dispatches this operation.",
             MessagePgpDecryptArgs,
             true,
             false,
@@ -728,6 +744,13 @@ pub struct MessageExportArgs {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct MessageSourceArgs {
+    /// Message id returned by messages_list.
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MessageImportArgs {
     /// Account id. Required when the mailbox has several accounts.
     pub account: Option<String>,
@@ -939,6 +962,13 @@ pub struct SendDryRunArgs {
     /// Optional PGP sign/encrypt options. The dry run performs the same signing and encryption as a
     /// real send, so the returned bytes prove what would leave the machine.
     pub pgp: Option<crate::pgp_mime::PgpSendOptions>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DraftCheckRequest {
+    /// Draft id returned by draft_save.
+    pub draft: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -1729,6 +1759,26 @@ pub struct DryRunResult {
     pub dry_run: crate::outbox::SendDryRun,
 }
 
+/// One deliverability issue found by `draft_check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DraftDeliverabilityWarning {
+    /// Stable machine-readable identifier for the check, for example `all_caps_subject`.
+    pub code: String,
+    /// `warn` or `info`.
+    pub severity: String,
+    /// Human-readable explanation shown to the sender.
+    pub message: String,
+}
+
+/// The result of `draft_check`: a read-only deliverability report for one draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DraftDeliverabilityReport {
+    pub draft_id: String,
+    /// True when no warning was found.
+    pub ok: bool,
+    pub warnings: Vec<DraftDeliverabilityWarning>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub message: MessageSummary,
@@ -2029,6 +2079,11 @@ pub fn dispatch(engine: &mut Engine, name: &str, args: Value) -> Result<Value, O
             let args: AttachmentGetArgs = parse(args)?;
             attachment(engine, args)
         }
+        "message_source" => {
+            let args: MessageSourceArgs = parse(args)?;
+            let result = engine.message_source(&args.id)?;
+            value(result)
+        }
         "message_export" => {
             let args: MessageExportArgs = parse(args)?;
             export(engine, args)
@@ -2115,6 +2170,10 @@ pub fn dispatch(engine: &mut Engine, name: &str, args: Value) -> Result<Value, O
         "outbox_mark_sent" => {
             let args: OutboxMarkSentArgs = parse(args)?;
             value(OutboxAction { outbox: engine.outbox_mark_sent(&args.id, args.confirm)? })
+        }
+        "draft_check" => {
+            let args: DraftCheckRequest = parse(args)?;
+            value(engine.draft_check(&args.draft)?)
         }
         "send_dry_run" => {
             let args: SendDryRunArgs = parse(args)?;

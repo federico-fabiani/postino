@@ -120,6 +120,11 @@ impl DaemonState {
         }
         match result {
             Ok(value) => {
+                if matches!(name.as_str(), "message_flag" | "thread_flag" | "message_move") {
+                    // The operation queued an IMAP write-back intent; push it after a short
+                    // debounce instead of waiting for the full sync interval.
+                    self.wake_intents();
+                }
                 self.clear_error();
                 Ok(value)
             }

@@ -56,6 +56,11 @@ pub struct DaemonState {
     pub(crate) registry: Arc<Vec<OpDef>>,
     pub(crate) wake_count: Arc<AtomicU64>,
     pub(crate) index_dirty: Arc<AtomicBool>,
+    /// A client changed flags or moved a message: queued IMAP write-back intents should be pushed
+    /// after a short debounce instead of waiting for the full sync interval.
+    intents_dirty: Arc<AtomicBool>,
+    /// Wakes the scheduler so it can arm or extend the intent-push debounce.
+    pub(crate) intents_notify: Arc<Notify>,
     pub(crate) account_count: usize,
     /// Daemon-owned tray, if the platform seam was injected (tests use a recorder or none).
     pub(crate) tray: Option<Arc<dyn Tray>>,
@@ -119,6 +124,8 @@ impl DaemonState {
             registry: Arc::new(postino_core::op_defs()),
             wake_count: Arc::new(AtomicU64::new(0)),
             index_dirty: Arc::new(AtomicBool::new(true)),
+            intents_dirty: Arc::new(AtomicBool::new(false)),
+            intents_notify: Arc::new(Notify::new()),
             account_count,
         }
     }
@@ -291,6 +298,21 @@ impl DaemonState {
 
     pub fn take_index_dirty(&self) -> bool {
         self.index_dirty.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn mark_intents_dirty(&self) {
+        self.intents_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn take_intents_dirty(&self) -> bool {
+        self.intents_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    /// A local flag or move operation queued write-back intents: arm the scheduler's short
+    /// debounced sync without counting it as a manual sync request.
+    pub fn wake_intents(&self) {
+        self.mark_intents_dirty();
+        self.intents_notify.notify_one();
     }
 
     pub fn count_wake(&self) {

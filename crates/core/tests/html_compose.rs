@@ -58,6 +58,56 @@ fn an_html_draft_compiles_inline_css_and_serializes_both_parts() {
 }
 
 #[test]
+fn draft_check_reports_deliverability_warnings_and_lists_in_the_registry() {
+    let mut engine = Engine::demo();
+    let defs = engine.tools();
+    let def = defs.iter().find(|def| def.name == "draft_check").expect("draft_check is registered");
+    assert!(def.read_only, "draft_check must be read-only");
+    assert!(!def.destructive);
+    assert!(!def.sensitive, "draft_check takes no credential and must stay available over MCP");
+    assert!(def.input_schema["properties"]["draft"].is_object(), "draft_check schema has no draft field");
+
+    let bad = engine
+        .call(
+            "draft_save",
+            json!({
+                "to": [{ "name": "Ada", "email": "ada@example.com" }],
+                "subject": "PREVENTIVO URGENTE",
+                "body_text": "Offerta riservata su bit.ly/xyz per i dettagli."
+            }),
+        )
+        .expect("save a draft with deliverability issues");
+    let bad_id = bad["draft"]["summary"]["id"].as_str().expect("draft id").to_owned();
+    let report = engine.call("draft_check", json!({ "draft": bad_id })).expect("check the draft");
+    assert_eq!(report["draft_id"], json!(bad_id));
+    assert_eq!(report["ok"], json!(false));
+    let warnings = report["warnings"].as_array().expect("warnings");
+    assert!(warnings.iter().any(|warning| warning["code"] == "all_caps_subject" && warning["severity"] == "warn"), "{warnings:?}");
+    assert!(warnings.iter().any(|warning| warning["code"] == "url_shortener" && warning["severity"] == "warn"), "{warnings:?}");
+    assert!(warnings.iter().all(|warning| warning["severity"] == "warn" || warning["severity"] == "info"));
+    assert!(warnings.iter().all(|warning| warning["message"].as_str().is_some_and(|message| !message.is_empty())));
+
+    let clean = engine
+        .call(
+            "draft_save",
+            json!({
+                "to": [{ "name": "Ada", "email": "ada@example.com" }],
+                "subject": "Preventivo",
+                "body_text": "Ciao Ada,\n\nquesta è una bozza pulita e completa."
+            }),
+        )
+        .expect("save a clean draft");
+    let clean_id = clean["draft"]["summary"]["id"].as_str().expect("draft id").to_owned();
+    let report = engine.call("draft_check", json!({ "draft": clean_id })).expect("check the clean draft");
+    assert_eq!(report["draft_id"], json!(clean_id));
+    assert_eq!(report["ok"], json!(true));
+    assert_eq!(report["warnings"], json!([]));
+
+    let unknown = engine.call("draft_check", json!({ "draft": "missing" })).expect_err("unknown draft");
+    assert!(matches!(unknown, postino_core::OpError::InvalidArgs(_)), "{unknown}");
+}
+
+#[test]
 fn export_rebuilds_the_compiled_parts_instead_of_leaking_the_source() {
     let harness = Harness::new();
     let vault = MemoryVault::new();

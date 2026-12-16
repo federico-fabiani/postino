@@ -2007,3 +2007,53 @@ fn a_real_send_leaves_one_sent_thread_and_no_draft_ghost() {
     assert!(!threads.threads.iter().any(|thread| thread.id.starts_with("thr_draft_")), "{:?}", threads.threads);
     assert!(store.get_thread(ACCOUNT_ID, &draft_thread, 50, 0).expect("old thread").is_none());
 }
+
+#[test]
+fn a_scheduled_send_dates_the_message_at_the_scheduled_instant() {
+    let harness = Harness::new();
+    let store = harness.open();
+    let vault = MemoryVault::new();
+    let smtp = RunningSmtp::start(0, |_, _| async {});
+    let imap = RunningAppendServer::start(0, Arc::new(Mutex::new(Vec::new())), true);
+    seed_account_with_smtp(
+        &store,
+        &vault,
+        ACCOUNT_ID,
+        imap.port(),
+        smtp.port(),
+        &[("drafts", "Drafts", FolderKind::Drafts), ("sent", "Sent", FolderKind::Sent)],
+    );
+    let mut engine = open_engine(&harness, &vault, &smtp, &imap);
+    let saved =
+        engine.save_draft(None, None, draft(vec![Address::new("", "one@example.com")], Vec::new(), Vec::new(), "Domani", "corpo")).expect("draft");
+    let at = chrono::Utc::now() + chrono::Duration::hours(24);
+    let queued = engine.send_schedule(&saved.summary.id, at).expect("schedule");
+    let row = store.get_outbox(&queued.outbox.id).expect("outbox lookup").expect("row");
+    let raw = store.blobs().get(&row.raw_blob_hash, 1024 * 1024).expect("raw blob");
+    let text = String::from_utf8_lossy(&raw);
+    let expected = format!("Date: {}", at.format("%a, %d %b %Y %H:%M:%S +0000"));
+    assert!(text.contains(&expected), "expected {expected:?} in {text}");
+    let saved_date = format!("Date: {}", saved.summary.date.format("%a, %d %b %Y %H:%M:%S +0000"));
+    assert!(!text.contains(&saved_date), "the old draft date {saved_date:?} must not date the scheduled message: {text}");
+    smtp.finish();
+    imap.finish();
+}
+
+#[test]
+fn an_inline_cid_image_attachment_serializes_inline_with_content_id() {
+    let harness = Harness::new();
+    let store = harness.open();
+    let vault = MemoryVault::new();
+    seed_account_with_smtp(&store, &vault, ACCOUNT_ID, 1, 1, &[("drafts", "Drafts", FolderKind::Drafts)]);
+    let mut engine = Engine::open_with_vault(harness.open(), vault).expect("engine");
+    let mut content = draft(vec![Address::new("", "one@example.com")], Vec::new(), Vec::new(), "Foto", "![foto](cid:att_img)\n");
+    content.attachments =
+        vec![postino_core::Attachment { id: "att_img".to_owned(), filename: "foto.png".to_owned(), mime: "image/png".to_owned(), size: 0 }];
+    let saved = engine.save_draft_with_format(None, None, content, Some(postino_core::BodyFormat::Html)).expect("draft");
+    engine.store_attachment_bytes(&saved.summary.id, "att_img", &[0x89, b'P', b'N', b'G']).expect("attachment bytes");
+    let dry = engine.send_dry_run(&saved.summary.id).expect("dry run");
+    let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &dry.raw_base64).expect("base64");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("Content-ID: <att_img>"), "{text}");
+    assert!(text.contains("Content-Disposition: inline; filename=\"foto.png\""), "{text}");
+}

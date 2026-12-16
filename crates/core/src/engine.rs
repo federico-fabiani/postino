@@ -17,6 +17,8 @@ use chrono::Utc;
 use postino_net::{CertificateDer, NetError, SmtpEnvelope, SmtpError, SmtpLimits};
 use postino_store::{FlagUpdate, IDENTITY_INDEX_KEY_PREFIX, IDENTITY_KEY_PREFIX, OutboxEntry, OutboxState, PgpKeyInsert, Store};
 use postino_sync::SyncError;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -25,7 +27,7 @@ use crate::model::{
     LabelColor, LabelSummary, MailTls, Message, MessageSummary, MessageTemplate, PgpKey, PgpPublicKey, Provider, SavedSearch, SmtpSettings,
     ThreadSummary, UnsubscribeInfo, snippet,
 };
-use crate::ops::{self, OpDef};
+use crate::ops::{self, DraftDeliverabilityReport, DraftDeliverabilityWarning, OpDef};
 use crate::outbox::{
     APPEND_LEASE_MS, BACKOFF_MAX_MS, LEASE_MS, MAX_ATTEMPTS, MAX_SUBMISSION_BYTES, OUTBOX_RETENTION_MS, OutboxEnvelope, OutboxList, OutboxRunReport,
     OutboxView, SendDryRun, SendEnvelope, SendQueued, UNDO_MS, backoff_ms, clear_halt, read_halt, view, write_halt,
@@ -48,8 +50,138 @@ pub(crate) fn unknown_message(id: &str) -> OpError {
     OpError::InvalidArgs(format!("unknown message {id:?}; use an id returned by messages_list"))
 }
 
+/// The most source text `message_source` returns, so a huge attachment cannot overflow the daemon
+/// IPC frame. A longer message reports `truncated: true` and its full `bytes` count.
+pub const MAX_SOURCE_VIEW_BYTES: usize = 512 * 1024;
+
+/// What [`Engine::message_source`] returns for one message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MessageSourceResult {
+    pub id: String,
+    /// True when the exact retained RFC 5322 bytes were returned.
+    pub exact: bool,
+    /// True when the source was cut at [`MAX_SOURCE_VIEW_BYTES`].
+    pub truncated: bool,
+    /// Full size of the source in bytes before truncation.
+    pub bytes: usize,
+    /// UTF-8 readable source, capped at [`MAX_SOURCE_VIEW_BYTES`].
+    pub source: String,
+}
+
 fn outgoing_mailbox(address: &postino_store::Address) -> postino_sync::mime::Mailbox {
     postino_sync::mime::Mailbox { name: (!address.name.is_empty()).then(|| address.name.clone()), address: address.email.clone() }
+}
+
+fn clean_header_value(value: &str) -> String {
+    value.chars().map(|character| if matches!(character, '\r' | '\n') { ' ' } else { character }).collect()
+}
+
+fn message_id_header_value(value: &str) -> String {
+    let value = clean_header_value(value.trim());
+    if value.starts_with('<') && value.ends_with('>') { value } else { format!("<{value}>") }
+}
+
+fn push_message_id_header(source: &mut String, name: &str, value: &str) {
+    let trimmed = clean_header_value(value.trim());
+    if trimmed.is_empty() {
+        return;
+    }
+    source.push_str(name);
+    source.push_str(": ");
+    source.push_str(&message_id_header_value(&trimmed));
+    source.push_str("\r\n");
+}
+
+/// Whether a folder belongs to a synced server mailbox. Local import folders stay `uid_validity = None`.
+fn folder_is_server_synced(store: &Store, folder_id: &str) -> Result<bool, OpError> {
+    let folder = store.get_folder(folder_id).map_err(store_map::read_error)?;
+    Ok(folder.is_some_and(|folder| folder.uid_validity.is_some()))
+}
+
+/// Queue a coalesced flag write-back for one message when it still has a server UID in a synced folder.
+fn enqueue_flag_writeback(store: &Store, message_id: &str, unread: Option<bool>, starred: Option<bool>, now: i64) -> Result<(), OpError> {
+    if unread.is_none() && starred.is_none() {
+        return Ok(());
+    }
+    let Some(row) = store.get_message(message_id).map_err(store_map::read_error)? else {
+        return Ok(());
+    };
+    let Some(uid) = row.uid else {
+        return Ok(());
+    };
+    if uid == 0 {
+        return Ok(());
+    }
+    let folder_id = row.summary.folder_id;
+    if !folder_is_server_synced(store, &folder_id)? {
+        return Ok(());
+    }
+    store.enqueue_flag_intent(&row.summary.account_id, message_id, &folder_id, uid, unread, starred, now).map_err(store_map::write_error)
+}
+
+fn crlf_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\r' => {
+                out.push_str("\r\n");
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            '\n' => out.push_str("\r\n"),
+            _ => out.push(character),
+        }
+    }
+    out
+}
+
+/// Rebuild a readable header block and body from stored fields, never inventing large attachment
+/// payloads or a Message-ID the message does not have.
+fn reconstruct_message_source(message: &Message, message_id: Option<&str>, in_reply_to: Option<&str>, references: &[String]) -> String {
+    let mut source = String::new();
+    let from = if message.summary.from.name.trim().is_empty() { message.summary.from.email.clone() } else { message.summary.from.display() };
+    source.push_str("From: ");
+    source.push_str(&clean_header_value(&from));
+    source.push_str("\r\n");
+    if !message.summary.to.is_empty() {
+        source.push_str("To: ");
+        source.push_str(&clean_header_value(&Address::format_list(&message.summary.to)));
+        source.push_str("\r\n");
+    }
+    if !message.cc.is_empty() {
+        source.push_str("Cc: ");
+        source.push_str(&clean_header_value(&Address::format_list(&message.cc)));
+        source.push_str("\r\n");
+    }
+    source.push_str("Subject: ");
+    source.push_str(&clean_header_value(&message.summary.subject));
+    source.push_str("\r\n");
+    source.push_str("Date: ");
+    source.push_str(&message.summary.date.to_rfc2822());
+    source.push_str("\r\n");
+    if let Some(message_id) = message_id {
+        push_message_id_header(&mut source, "Message-ID", message_id);
+    }
+    if let Some(in_reply_to) = in_reply_to {
+        push_message_id_header(&mut source, "In-Reply-To", in_reply_to);
+    }
+    let references =
+        references.iter().map(|reference| message_id_header_value(reference.trim())).filter(|reference| reference != "<>").collect::<Vec<_>>();
+    if !references.is_empty() {
+        source.push_str("References: ");
+        source.push_str(&references.join(" "));
+        source.push_str("\r\n");
+    }
+    source.push_str("MIME-Version: 1.0\r\n");
+    source.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
+    source.push_str(&crlf_lines(&message.body_text));
+    if let Some(html) = message.body_html.as_deref().filter(|html| !html.trim().is_empty()) {
+        source.push_str("\r\n\r\n--- text/html ---\r\n");
+        source.push_str(&crlf_lines(html));
+    }
+    source
 }
 
 fn ensure_eml_size(size: usize) -> Result<(), OpError> {
@@ -1448,6 +1580,13 @@ impl Engine {
         if changed > 0 {
             if let Some(store) = &self.store {
                 store.set_flags(&ids, postino_store::FlagUpdate { unread, starred }).map_err(store_map::write_error)?;
+                let now = Utc::now().timestamp_millis();
+                for (message_id, was_unread, was_starred) in &before {
+                    let changed_here = unread.is_some_and(|wanted| wanted != *was_unread) || starred.is_some_and(|wanted| wanted != *was_starred);
+                    if changed_here {
+                        enqueue_flag_writeback(store, message_id, unread, starred, now)?;
+                    }
+                }
                 let touched = ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
                 for message in &mut self.messages {
                     if !touched.contains(message.id.as_str()) {
@@ -1778,6 +1917,51 @@ impl Engine {
             .map_err(|error| OpError::Failed(format!("the stored message could not be serialized as .eml: {error}")))?;
         ensure_eml_size(serialized.raw.len())?;
         Ok((serialized.raw, false))
+    }
+
+    /// Read one message as text for inspecting its headers and structure.
+    ///
+    /// A row with retained raw RFC 5322 bytes (a PGP signed/encrypted or imported message that kept
+    /// its source) is returned as those exact bytes decoded lossily and `exact` is true. Every other
+    /// row is reconstructed deterministically from the stored headers, threading metadata, body text
+    /// and optional HTML body, without inventing attachment payloads. The returned source is capped
+    /// at [`MAX_SOURCE_VIEW_BYTES`] on a valid UTF-8 boundary; `bytes` is the full source size.
+    pub fn message_source(&self, id: &str) -> Result<MessageSourceResult, OpError> {
+        let message = self.message_result(id)?.ok_or_else(|| unknown_message(id))?;
+        let (full, bytes, exact) = match self.store.as_ref() {
+            Some(store) => {
+                if let Some(hash) = store.message_raw_blob_hash(id).map_err(store_map::read_error)? {
+                    let raw = store.blobs().get(&hash, crate::pgp_mime::MAX_RAW_MESSAGE_BYTES).map_err(store_map::blob_read_error)?;
+                    let bytes = raw.len();
+                    (String::from_utf8_lossy(&raw).into_owned(), bytes, true)
+                } else {
+                    let message_id = store.get_message_with_attachments(id).map_err(store_map::read_error)?.and_then(|(row, _)| row.message_id);
+                    let threading = store.message_threading(id).map_err(store_map::read_error)?;
+                    let (in_reply_to, references) = threading
+                        .as_ref()
+                        .map(|threading| (threading.in_reply_to.as_deref(), threading.references.as_slice()))
+                        .unwrap_or((None, &[]));
+                    let reconstructed = reconstruct_message_source(&message, message_id.as_deref(), in_reply_to, references);
+                    let bytes = reconstructed.len();
+                    (reconstructed, bytes, false)
+                }
+            }
+            None => {
+                let reconstructed = reconstruct_message_source(&message, None, None, &[]);
+                let bytes = reconstructed.len();
+                (reconstructed, bytes, false)
+            }
+        };
+        let (source, truncated) = if full.len() <= MAX_SOURCE_VIEW_BYTES {
+            (full.as_str(), false)
+        } else {
+            let mut end = MAX_SOURCE_VIEW_BYTES;
+            while end > 0 && !full.is_char_boundary(end) {
+                end -= 1;
+            }
+            (full.get(..end).unwrap_or_default(), true)
+        };
+        Ok(MessageSourceResult { id: id.to_owned(), exact, truncated, bytes, source: source.to_owned() })
     }
 
     /// Import one `.eml` file into a per-account local `Import` folder.
@@ -3317,6 +3501,7 @@ impl Engine {
         }
         if let Some(store) = &self.store {
             store.set_flags(&[id.to_owned()], FlagUpdate { unread, starred }).map_err(store_map::write_error)?;
+            enqueue_flag_writeback(store, id, unread, starred, Utc::now().timestamp_millis())?;
         }
         let Some(message) = self.messages.iter_mut().find(|message| message.id == id) else {
             return Err(OpError::Failed(format!("unknown message {id:?}")));
@@ -3356,6 +3541,7 @@ impl Engine {
         let target_kind = target.kind;
         let current = self.messages.iter().find(|message| message.id == id).ok_or_else(|| unknown_message(id))?;
         let current_kind = self.folders.iter().find(|folder| folder.id == current.folder_id).map(|folder| folder.kind);
+        let mut pending_move = None;
         if let Some(store) = &self.store {
             // The store, not this engine's snapshot, says where the message is. A stale view must not
             // move a row another process already sent, and a vanished row is not a movable message.
@@ -3366,12 +3552,25 @@ impl Engine {
             if row.summary.folder_id != current.folder_id {
                 return Err(OpError::InvalidArgs(format!("message {id:?} changed in another session; refresh the mailbox before moving it")));
             }
+            if row.summary.folder_id != target_id
+                && let Some(uid) = row.uid
+                && uid > 0
+                && folder_is_server_synced(store, &row.summary.folder_id)?
+                && folder_is_server_synced(store, &target_id)?
+            {
+                pending_move = Some((row.summary.account_id, row.summary.folder_id, uid));
+            }
         }
         if let Some(state) = self.outbox_lock_for(id, current_kind)? {
             return Err(OpError::InvalidArgs(outbox_lock_message("message", id, state, "spostato")));
         }
         if let Some(store) = &self.store {
             store.move_messages(&[id.to_owned()], &target_id).map_err(store_map::write_error)?;
+            if let Some((account_id, source_folder_id, source_uid)) = pending_move {
+                store
+                    .enqueue_move_intent(&account_id, id, &source_folder_id, source_uid, &target_id, Utc::now().timestamp_millis())
+                    .map_err(store_map::write_error)?;
+            }
         }
         let Some(message) = self.messages.iter_mut().find(|message| message.id == id) else {
             return Err(OpError::Failed(format!("unknown message {id:?}")));
@@ -3728,6 +3927,49 @@ impl Engine {
         self.queue_send(draft_id, pgp, send_at.timestamp_millis().max(now), now)
     }
 
+    /// Run local anti-spam and deliverability checks on a draft without sending or mutating it.
+    ///
+    /// The draft must live in a Drafts folder. Inline images are attachments referenced by
+    /// `cid:<attachment_id>` in either body part; the MIME crate owns the actual warning rules.
+    pub fn draft_check(&self, draft_id: &str) -> Result<DraftDeliverabilityReport, OpError> {
+        let message = self.message_result(draft_id)?.ok_or_else(|| unknown_message(draft_id))?;
+        let folder = self
+            .folders
+            .iter()
+            .find(|folder| folder.id == message.summary.folder_id)
+            .ok_or_else(|| OpError::Failed(format!("draft {draft_id:?} lives in an unknown folder")))?;
+        if folder.kind != FolderKind::Drafts {
+            return Err(OpError::InvalidArgs(format!("message {draft_id:?} is not a draft")));
+        }
+        let inline_images = message
+            .attachments
+            .iter()
+            .filter(|attachment| {
+                let marker = format!("cid:{}", attachment.id);
+                message.body_text.contains(&marker) || message.body_html.as_deref().is_some_and(|html| html.contains(&marker))
+            })
+            .count();
+        let warnings = postino_sync::mime::check_deliverability(
+            &message.summary.subject,
+            &message.body_text,
+            message.summary.to.len(),
+            inline_images,
+            message.attachments.len(),
+        )
+        .into_iter()
+        .map(|warning| DraftDeliverabilityWarning {
+            code: warning.code.to_owned(),
+            severity: match warning.severity {
+                postino_sync::mime::WarningSeverity::Warn => "warn",
+                postino_sync::mime::WarningSeverity::Info => "info",
+            }
+            .to_owned(),
+            message: warning.message,
+        })
+        .collect::<Vec<_>>();
+        Ok(DraftDeliverabilityReport { draft_id: message.summary.id, ok: warnings.is_empty(), warnings })
+    }
+
     /// Serialize a draft and return the exact bytes without touching the outbox.
     ///
     /// The same builder as a real send, so a dry run proves what would leave the machine. No network
@@ -3738,7 +3980,7 @@ impl Engine {
 
     /// Dry run with explicit PGP sign/encrypt options.
     pub fn send_dry_run_with_pgp(&self, draft_id: &str, pgp: &crate::pgp_mime::PgpSendOptions) -> Result<SendDryRun, OpError> {
-        let (serialized, _account, _message) = self.submission_for_draft(draft_id, pgp)?;
+        let (serialized, _account, _message) = self.submission_for_draft(draft_id, pgp, None)?;
         let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &serialized.raw);
         Ok(SendDryRun {
             raw_base64: encoded,
@@ -3758,7 +4000,7 @@ impl Engine {
         {
             return Err(OpError::InvalidArgs(format!("draft {draft_id:?} changed in another session; refresh the mailbox before sending it")));
         }
-        let (serialized, account, _message) = self.submission_for_draft(draft_id, pgp)?;
+        let (serialized, account, _message) = self.submission_for_draft(draft_id, pgp, chrono::DateTime::from_timestamp_millis(send_at))?;
         // Re-check after the body read: another process may have saved between the snapshot check and
         // serialization. The revision is store-owned and changes on every save.
         if let Some(revision) = revision
@@ -3940,6 +4182,7 @@ impl Engine {
         &self,
         draft_id: &str,
         pgp: &crate::pgp_mime::PgpSendOptions,
+        send_at: Option<chrono::DateTime<Utc>>,
     ) -> Result<(postino_sync::SerializedSubmission, Account, Message), OpError> {
         let current = self.message_result(draft_id)?.ok_or_else(|| unknown_message(draft_id))?;
         let folder = self
@@ -3959,7 +4202,12 @@ impl Engine {
         if current.summary.to.is_empty() && current.cc.is_empty() && current.bcc.is_empty() {
             return Err(OpError::InvalidArgs("a message needs at least one recipient".to_owned()));
         }
+        let submission_date = match send_at {
+            Some(at) if (at - current.summary.date).num_seconds().abs() > 300 => at,
+            _ => current.summary.date,
+        };
         let composed = composed_draft_parts(&current)?;
+        let body_html = composed.as_ref().map(|body| body.html.as_str()).or(current.body_html.as_deref());
         let mut attachments = Vec::with_capacity(current.attachments.len());
         for attachment in &current.attachments {
             let data = self.attachment_bytes(&attachment.id).map_err(|error| {
@@ -3968,11 +4216,18 @@ impl Engine {
                     attachment.filename
                 ))
             })?;
+            let cid_marker = format!("cid:{}", attachment.id);
+            let content_id =
+                if body_html.is_some_and(|html| html.contains(&cid_marker)) || (composed.is_some() && current.body_text.contains(&cid_marker)) {
+                    Some(attachment.id.clone())
+                } else {
+                    None
+                };
             attachments.push(postino_sync::SubmissionAttachment {
                 filename: attachment.filename.clone(),
                 mime: attachment.mime.clone(),
                 data,
-                content_id: None,
+                content_id,
             });
         }
         let submission = postino_sync::Submission {
@@ -3981,7 +4236,7 @@ impl Engine {
             cc: current.cc.iter().map(mailbox).collect(),
             bcc: current.bcc.iter().map(mailbox).collect(),
             subject: current.summary.subject.clone(),
-            date: current.summary.date,
+            date: submission_date,
             text: composed.as_ref().map_or_else(|| current.body_text.clone(), |body| body.text.clone()),
             html: composed.map(|body| body.html).or_else(|| current.body_html.clone()),
             attachments,

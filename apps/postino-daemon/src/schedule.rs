@@ -16,6 +16,8 @@ use crate::dispatch::error_category;
 const OUTBOX_DRAIN: Duration = Duration::from_millis(100);
 /// A failed background step is retried no sooner than this; it never becomes a busy loop.
 const RETRY: Duration = Duration::from_secs(30);
+/// Rapid flag/move mutations coalesce into one write-back push after this debounce.
+const INTENT_PUSH_DEBOUNCE: Duration = Duration::from_secs(2);
 
 pub async fn run(state: Arc<DaemonState>) {
     recover(&state).await;
@@ -25,9 +27,13 @@ pub async fn run(state: Arc<DaemonState>) {
     // Give the first client a moment to subscribe to index progress; the daemon is already serving.
     let mut next_index = Instant::now() + Duration::from_millis(250);
     let mut outbox_wake = if state.config.outbox_on_start { Instant::now() } else { Instant::now() + Duration::from_secs(24 * 60 * 60) };
+    let mut intent_wake: Option<Instant> = None;
     loop {
         if state.shutdown.is_cancelled() {
             break;
+        }
+        if state.take_intents_dirty() {
+            intent_wake = Some(Instant::now() + INTENT_PUSH_DEBOUNCE);
         }
         let now_for_index = Instant::now();
         if state.index_dirty() && next_index > now_for_index + state.config.index_tick {
@@ -36,6 +42,9 @@ pub async fn run(state: Arc<DaemonState>) {
             next_index = now_for_index;
         }
         let mut deadline = next_sync.min(next_gc).min(outbox_wake);
+        if let Some(wake) = intent_wake {
+            deadline = deadline.min(wake);
+        }
         if state.index_dirty() || next_index <= deadline {
             deadline = deadline.min(next_index);
         }
@@ -51,6 +60,7 @@ pub async fn run(state: Arc<DaemonState>) {
             _ = state.outbox_notify.notified() => {
                 outbox_notified = true;
             }
+            _ = state.intents_notify.notified() => {}
             _ = sleep_until(wake) => {}
         }
         state.count_wake();
@@ -58,9 +68,26 @@ pub async fn run(state: Arc<DaemonState>) {
         if outbox_notified || now >= outbox_wake {
             outbox_wake = run_outbox(&state).await;
         }
+        let mut synced = false;
         if sync_requested || now >= next_sync {
             run_sync(&state).await;
             next_sync = Instant::now() + state.config.sync_interval + jitter(&state);
+            synced = true;
+        }
+        if let Some(wake) = intent_wake
+            && now >= wake
+        {
+            intent_wake = None;
+            if !synced {
+                if state.is_sync_active() {
+                    // A client sync is already running; retry after RETRY, never spin on a past
+                    // deadline.
+                    intent_wake = Some(Instant::now() + RETRY);
+                } else {
+                    run_sync(&state).await;
+                    next_sync = Instant::now() + state.config.sync_interval + jitter(&state);
+                }
+            }
         }
         if state.index_dirty() && now >= next_index {
             match run_index(&state).await {

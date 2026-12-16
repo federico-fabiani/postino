@@ -219,6 +219,90 @@ async fn rules_run_after_a_sync_and_mark_the_new_message() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flag_and_move_mutations_push_their_intents_after_the_short_debounce() {
+    let tls = postino_testkit::TlsFixture::generate();
+    let shared = postino_testkit::SharedMailbox::new(vec![
+        postino_testkit::TestFolder::new("INBOX", 10)
+            .with_special_use("\\Inbox")
+            .with_messages(vec![postino_testkit::TestMessage::synthetic(postino_testkit::synthetic_message(1))]),
+        postino_testkit::TestFolder::new("Archive", 11).with_special_use("\\Archive"),
+    ]);
+    let server_shared = shared.clone();
+    // The initial manual sync opens one session; the flag push and the move push open the next two.
+    let server = postino_testkit::FakeServer::start_tls_many(&tls, 3, move |conn| {
+        let shared = server_shared.clone();
+        async move {
+            let _ = postino_testkit::serve_shared_mailbox(conn, shared, false).await;
+        }
+    })
+    .await;
+    let fixture = Fixture::new().with_vault(MockVault::with(postino_testkit::PASSWORD, None));
+    fixture.seed(server.port(), None);
+    let mut config = fixture.config();
+    config.extra_roots = vec![tls.ca()];
+    config.sync_jitter = false;
+    config.sync_interval = Duration::from_secs(3600);
+    let daemon = Daemon::spawn(config).expect("daemon");
+    let mut client = fixture.client("intent-test").await;
+    let report = op(&mut client, "sync_now", json!({ "account": ACCOUNT })).await;
+    assert_eq!(report["fetched"], 1, "{report}");
+    let folders = op(&mut client, "folders_list", json!({ "account": ACCOUNT })).await;
+    let folder_id = |name: &str| {
+        folders["folders"]
+            .as_array()
+            .and_then(|folders| folders.iter().find(|folder| folder["name"] == name))
+            .and_then(|folder| folder["id"].as_str())
+            .map(str::to_owned)
+    };
+    let inbox = folder_id("INBOX").expect("synced INBOX");
+    let archive = folder_id("Archive").expect("synced Archive");
+    let list = op(&mut client, "messages_list", json!({ "folder": inbox })).await;
+    let id = list["messages"][0]["id"].as_str().expect("message id").to_owned();
+    assert!(
+        shared
+            .folder("INBOX")
+            .is_some_and(|folder| folder.messages.iter().all(|message| message.flags.iter().all(|flag| !flag.eq_ignore_ascii_case("\\Seen")))),
+        "the initial sync already marked the server message seen"
+    );
+    op(&mut client, "message_flag", json!({ "id": id, "unread": false })).await;
+    let pushed = wait_for(Duration::from_secs(8), || {
+        shared
+            .folder("INBOX")
+            .is_some_and(|folder| folder.messages.iter().any(|message| message.flags.iter().any(|flag| flag.eq_ignore_ascii_case("\\Seen"))))
+    })
+    .await;
+    assert!(pushed, "the daemon did not push the queued flag intent after the debounce: {:?}", shared.folder("INBOX"));
+    // Wait for the background sync to finish before queuing the next mutation, so its debounce does
+    // not expire while the scheduler still sees an active sync.
+    let mut idle = false;
+    for _ in 0..250 {
+        let status = client.call(method::DAEMON_STATUS, json!({}), Duration::from_secs(5)).await.expect("status");
+        if status["accounts_syncing"].as_array().is_some_and(Vec::is_empty) {
+            assert_eq!(status["manual_syncs"], 0, "an intent push must not be counted as a manual sync: {status}");
+            idle = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(idle, "the intent-push sync did not finish");
+    op(&mut client, "message_move", json!({ "id": id, "folder": archive })).await;
+    let moved = wait_for(Duration::from_secs(8), || {
+        shared.folder("INBOX").is_some_and(|folder| folder.messages.is_empty())
+            && shared.folder("Archive").is_some_and(|folder| folder.messages.len() == 1)
+    })
+    .await;
+    assert!(
+        moved,
+        "the daemon did not push the queued move intent after the debounce: INBOX {:?}, Archive {:?}",
+        shared.folder("INBOX"),
+        shared.folder("Archive")
+    );
+    drop(client);
+    daemon.shutdown().expect("shutdown");
+    server.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_index_advances_in_batches_and_reports_progress() {
     let fixture = Fixture::new();
     fixture.seed(1, None);
