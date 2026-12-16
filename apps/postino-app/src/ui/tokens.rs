@@ -60,17 +60,20 @@ pub mod size {
     /// control sits on the panel edge.
     pub const STATUS: f32 = 32.0;
     pub const SIDEBAR: f32 = 240.0;
-    /// Composer modal card. Wider cards would leave the list and the reading pane too narrow to
-    /// keep the composer a layer over the mail instead of a second window.
-    pub const COMPOSER_CARD_WIDTH: f32 = 640.0;
-    pub const COMPOSER_HEIGHT: f32 = 600.0;
+    /// Composer modal card when reduced; by default the composer fills the workspace area.
+    pub const COMPOSER_CARD_WIDTH: f32 = 800.0;
+    pub const COMPOSER_HEIGHT: f32 = 680.0;
     pub const COMPOSER_HEADER: f32 = 40.0;
-    /// The pinned title/rule/account block above the scrolling body. The body is what moves; the
-    /// header and the footer keep their position at every window size.
-    pub const COMPOSER_HEADER_BLOCK: f32 = 78.0;
-    pub const COMPOSER_ACCOUNT_ROW: f32 = 20.0;
-    pub const COMPOSER_FOOTER_BLOCK: f32 = 68.0;
-    pub const COMPOSER_BODY_MIN: f32 = 96.0;
+    /// The pinned field rows above the writing sheet.
+    pub const COMPOSER_FIELD_LABEL: f32 = 38.0;
+    pub const COMPOSER_FIELD_ROW: f32 = 38.0;
+    pub const COMPOSER_SUBJECT_ROW: f32 = 48.0;
+    pub const COMPOSER_PGP_ROW: f32 = 34.0;
+    pub const COMPOSER_TOOLBAR: f32 = 36.0;
+    pub const COMPOSER_FOOTER_BLOCK: f32 = 52.0;
+    pub const COMPOSER_BODY_MIN: f32 = 200.0;
+    pub const COMPOSER_CHIP_HEIGHT: f32 = 28.0;
+    pub const COMPOSER_CHIP_MAX: f32 = 240.0;
     pub const ATTACHMENT_LIST_MAX: f32 = 72.0;
     /// Command palette: a modal layer, not a window. Ten rows are enough to scan a filtered list;
     /// the rest scrolls inside the palette.

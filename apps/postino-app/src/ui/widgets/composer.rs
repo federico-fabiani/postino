@@ -4,9 +4,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Utc};
 use eframe::egui::containers::Sides;
 use eframe::egui::text::{CCursor, CCursorRange};
-use eframe::egui::{self, Align, FontFamily, FontId, Frame, Layout, Margin, Rect, ScrollArea, Stroke, TextEdit, Ui, UiBuilder, Vec2, pos2};
+use eframe::egui::{self, Align, FontId, Frame, Layout, Margin, Rect, Stroke, TextEdit, Ui, UiBuilder, Vec2, pos2};
 use postino_core::{
     Account, Address, Attachment, BodyFormat, Identity, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, MAX_DRAFT_ATTACHMENTS, MessageTemplate,
     PgpKey,
@@ -17,7 +18,7 @@ use crate::ui::icons;
 use crate::ui::tokens::{self, inset, radius, size as ui_size, space, type_size};
 use crate::ui::typography::{self, Role};
 use crate::ui::widgets::suggest;
-use crate::ui::widgets::{Button, ButtonSize, IconButton, IconButtonSize, SectionHeader, TextField};
+use crate::ui::widgets::{Button, ButtonSize, IconButton, IconButtonSize};
 
 /// Wait this long after the last keystroke before autosaving. Short enough to feel automatic,
 /// long enough that typing a sentence does not write on every key.
@@ -120,6 +121,19 @@ pub struct ComposerState {
     pub saved_at: Option<String>,
     pub save_error: Option<String>,
     pub notice: Option<String>,
+    /// The email-safe HTML preview sheet over the composer. It is display-only and rebuilds from
+    /// the source every frame; it lives here because the sheet belongs to this surface, not to the
+    /// shell behind it.
+    pub preview: bool,
+    /// Fill the workspace area by default; can be reduced to the centered card.
+    pub expanded: bool,
+    /// The widget that owned the keyboard when the composer opened. Closing the modal returns
+    /// focus there instead of dropping the user on the shell with no focus at all.
+    pub return_focus: Option<egui::Id>,
+    /// Set when a composer opens, cleared once [`Self::return_focus`] has captured the widget the
+    /// keyboard has to go back to. Part of the composer because it only marks the one frame in
+    /// which this surface takes the keyboard.
+    pub focus_pending: bool,
     /// Public key ids selected for this send. Signing uses `pgp_sign`; encryption uses every id.
     pub pgp_sign: Option<String>,
     pub pgp_encrypt: Vec<String>,
@@ -144,8 +158,8 @@ impl ComposerState {
             show_bcc: false,
             subject: String::new(),
             body: String::new(),
-            body_format: BodyFormat::Plain,
-            body_format_explicit: false,
+            body_format: BodyFormat::Html,
+            body_format_explicit: true,
             attachments: Vec::new(),
             in_reply_to: None,
             forward_sources: Vec::new(),
@@ -157,6 +171,10 @@ impl ComposerState {
             saved_at: None,
             save_error: None,
             notice: None,
+            preview: false,
+            expanded: true,
+            return_focus: None,
+            focus_pending: false,
             pgp_sign: None,
             pgp_encrypt: Vec::new(),
             session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
@@ -228,6 +246,16 @@ impl ComposerState {
                 let (replacement, (selection_start, selection_end)) = wrap(selected, "*", "testo");
                 (replacement, (start + selection_start, start + selection_end))
             }
+            FormatAction::Strikethrough => {
+                let (replacement, (selection_start, selection_end)) = wrap(selected, "~~", "testo barrato");
+                (replacement, (start + selection_start, start + selection_end))
+            }
+            FormatAction::Checklist => prefix_lines(&self.body, start_byte, end_byte, "- [ ] ", start_byte == end_byte),
+            FormatAction::Table => {
+                let replacement = "| Colonna 1 | Colonna 2 |\n| --- | --- |\n| Testo | Testo |".to_owned();
+                let end = start + replacement.chars().count();
+                (replacement, (end, end))
+            }
             FormatAction::Link => {
                 if selected.is_empty() {
                     ("[testo](https://)".to_owned(), (start + 1, start + 6))
@@ -257,6 +285,15 @@ impl ComposerState {
         state.open = false;
         state
     }
+
+    /// Close the surface and forget the draft fields, but keep [`Self::return_focus`]: the shell
+    /// hands the keyboard back in the same frame the modal disappears, after this reset, and a
+    /// close that wiped the id would strand focus on a text field that no longer exists.
+    pub fn close(&mut self) {
+        let return_focus = self.return_focus;
+        *self = Self::closed();
+        self.return_focus = return_focus;
+    }
 }
 
 impl Default for ComposerState {
@@ -269,9 +306,12 @@ impl Default for ComposerState {
 enum FormatAction {
     Bold,
     Italic,
+    Strikethrough,
     Bullet,
+    Checklist,
     Quote,
     Link,
+    Table,
 }
 
 #[derive(Default)]
@@ -291,6 +331,10 @@ pub struct ComposerResponse {
     pub insert_template: Option<String>,
     /// Ask the screen to show the email-safe HTML preview.
     pub preview: bool,
+    /// Ask the screen to pick an image and insert it inline with a `cid:` reference.
+    pub attach_inline_image: bool,
+    /// Schedule the saved draft for delivery at this instant.
+    pub schedule_at: Option<DateTime<Utc>>,
 }
 
 pub struct Composer<'a> {
@@ -303,6 +347,7 @@ pub struct Composer<'a> {
     templates: &'a [MessageTemplate],
     identities: &'a [Identity],
     correspondents: Option<&'a mut suggest::Fetch<'a>>,
+    now_utc: DateTime<Utc>,
 }
 
 impl<'a> Composer<'a> {
@@ -318,7 +363,16 @@ impl<'a> Composer<'a> {
             templates: &[],
             identities: &[],
             correspondents: None,
+            now_utc: DateTime::<Utc>::UNIX_EPOCH,
         }
+    }
+
+    /// The app-owned clock, used for the scheduling presets. Tests keep a fixed instant instead of
+    /// reading the wall clock inside the component.
+    #[must_use]
+    pub fn now_utc(mut self, now: DateTime<Utc>) -> Self {
+        self.now_utc = now;
+        self
     }
 
     /// Recipient completions for the To/Cc/Bcc fields. The provider runs once per typed token.
@@ -328,14 +382,15 @@ impl<'a> Composer<'a> {
         self
     }
 
-    /// Alternate senders for the account. An empty list keeps the From row read-only.
+    /// Alternate senders for the account. An empty list hides the From row completely.
     #[must_use]
     pub fn identities(mut self, identities: &'a [Identity]) -> Self {
         self.identities = identities;
         self
     }
 
-    /// Local compose templates. The screen owns loading and insertion; an empty list hides the menu.
+    /// Local compose templates. The screen owns loading and insertion; an empty list disables the
+    /// menu with a reason.
     #[must_use]
     pub fn templates(mut self, templates: &'a [MessageTemplate]) -> Self {
         self.templates = templates;
@@ -381,79 +436,134 @@ impl<'a> Composer<'a> {
     fn show_session(mut self, ui: &mut Ui) -> ComposerResponse {
         let t = tokens::tokens(ui.visuals().dark_mode);
         let now = ui.input(|input| input.time);
-        let session = self.state.session;
         let mut response = ComposerResponse::default();
 
-        // The caller sizes the surface: a centred card at >= 1000×700, a sheet with LG margins
-        // below it. The header and the footer are pinned here; only the body scrolls.
         let area = ui.max_rect();
-        // A drop anywhere on the composer is an attachment; the component reports paths and the
-        // screen owns the bounded read. Doing it here (not inside the pinned strip) keeps the body
-        // a valid drop target too.
+        // A drop anywhere on the composer is an attachment; the screen owns the bounded read.
         if ui.ctx().pointer_interact_pos().is_some_and(|pointer| area.contains(pointer)) {
             for file in ui.ctx().input(|input| input.raw.dropped_files.clone()) {
                 response.dropped_files.push(file.path().to_path_buf());
             }
         }
-        let header_rect = Rect::from_min_size(area.min, Vec2::new(area.width(), ui_size::COMPOSER_HEADER_BLOCK));
-        let footer_rect = Rect::from_min_max(pos2(area.min.x, area.max.y - ui_size::COMPOSER_FOOTER_BLOCK), area.max);
-        let strip_height = self.attachment_strip_height();
-        let strip_rect = Rect::from_min_max(
-            pos2(area.min.x, (footer_rect.min.y - strip_height - space::XS).max(header_rect.max.y)),
-            pos2(area.max.x, (footer_rect.min.y - space::XS).max(header_rect.max.y)),
-        );
-        let body_rect = Rect::from_min_max(pos2(area.min.x, header_rect.max.y + space::XS), pos2(area.max.x, strip_rect.min.y - space::XS));
-
-        self.header(ui, &t, header_rect, &mut response);
 
         let parsed = self.state.recipients();
         let addresses_ok = parsed.is_ok();
         let send_ready = parsed.as_ref().is_ok_and(|(to, cc, bcc)| !to.is_empty() || !cc.is_empty() || !bcc.is_empty());
-        let recipient_error = parsed.err();
+        let recipient_error = parsed.as_ref().err().cloned();
+        let recipient_count = parsed.as_ref().map_or(0, |(to, _, _)| to.len());
+        let inline_count = self
+            .state
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.mime.starts_with("image/") && self.state.body.contains(&format!("cid:{}", attachment.id)))
+            .count();
+        let warnings =
+            postino_mime::check_deliverability(&self.state.subject, &self.state.body, recipient_count, inline_count, self.state.attachments.len());
+        let show_warnings = self.state.dirty || !self.state.body.trim().is_empty() || !self.state.subject.trim().is_empty();
+        let warnings = if show_warnings { warnings } else { Vec::new() };
+
+        // 1. Top bar: quiet draft status on the left, window actions on the right.
+        let header_rect = Rect::from_min_size(area.min, Vec2::new(area.width(), ui_size::COMPOSER_HEADER));
+        self.header(ui, &t, header_rect, &mut response);
+
+        // 2. Bottom bar: secondary actions on the left, primary Send on the right.
+        let footer_rect = Rect::from_min_max(pos2(area.min.x, (area.max.y - ui_size::COMPOSER_FOOTER_BLOCK).max(header_rect.max.y)), area.max);
+
+        // 3. Full-width content area between top bar and bottom bar, aligned to header and footer.
+        let column_top = header_rect.max.y + space::SM;
+        let column_bottom = footer_rect.min.y;
+        let col = Rect::from_min_max(pos2(area.min.x, column_top), pos2(area.max.x, column_bottom.max(column_top)));
+
         let mut changed = false;
-        ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
-            ui.spacing_mut().scroll = tokens::scroll_style();
-            let scroll = egui::ScrollArea::vertical()
-                .id_salt(("composer-body-scroll", session))
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-                .show(ui, |ui| {
-                    changed |= self.recipient_field(ui, &t, "A", ComposerFocus::To, icons::USER);
-                    if self.state.show_cc {
-                        changed |= self.recipient_field(ui, &t, "Cc", ComposerFocus::Cc, icons::USER);
-                    }
-                    if self.state.show_bcc {
-                        changed |= self.recipient_field(ui, &t, "Bcc", ComposerFocus::Bcc, icons::USER);
-                    }
-                    if let Some(error) = &recipient_error {
-                        ui.label(typography::text(Role::Caption, error.as_str(), t.danger));
-                    }
-                    self.pgp_bar(ui, &t);
-                    ui.add_space(space::XS);
+        let mut y = col.min.y;
 
-                    let subject = TextField::new(&mut self.state.subject, "Oggetto")
-                        .id_salt(("composer-subject", self.state.session))
-                        .icon(icons::MAIL)
-                        .focus(self.state.focus == Some(ComposerFocus::Subject))
-                        .show(ui);
-                    changed |= subject.changed();
-                    ui.add_space(space::SM);
+        if !self.identities.is_empty() || self.state.sender.is_some() {
+            let da_rect = Rect::from_min_size(pos2(col.min.x, y), Vec2::new(col.width(), ui_size::COMPOSER_FIELD_ROW));
+            self.da_row(ui, &t, da_rect);
+            ui.painter().hline(col.x_range(), da_rect.max.y, hairline(&t));
+            y = da_rect.max.y;
+        }
 
-                    self.formatting_bar(ui, &t, now, &mut response);
-                    changed |= self.body_field(ui, &t);
-                    // A little tail so the last line of the body breathes at the scroll edge.
-                    ui.add_space(space::SM);
-                });
-            #[cfg(test)]
-            crate::app::probe::composer_scroll(ui, scroll.state.offset.y, scroll.inner_rect, scroll.content_size);
-            #[cfg(not(test))]
-            let _ = scroll;
-        });
+        let to_rect = Rect::from_min_size(pos2(col.min.x, y), Vec2::new(col.width(), ui_size::COMPOSER_FIELD_ROW));
+        changed |= self.recipient_row(ui, &t, to_rect, ComposerFocus::To);
+        ui.painter().hline(col.x_range(), to_rect.max.y, hairline(&t));
+        y = to_rect.max.y;
 
-        if strip_height > 0.0 {
-            ui.scope_builder(UiBuilder::new().max_rect(strip_rect), |ui| {
+        if self.state.show_cc {
+            let cc_rect = Rect::from_min_size(pos2(col.min.x, y), Vec2::new(col.width(), ui_size::COMPOSER_FIELD_ROW));
+            changed |= self.recipient_row(ui, &t, cc_rect, ComposerFocus::Cc);
+            ui.painter().hline(col.x_range(), cc_rect.max.y, hairline(&t));
+            y = cc_rect.max.y;
+        }
+        if self.state.show_bcc {
+            let bcc_rect = Rect::from_min_size(pos2(col.min.x, y), Vec2::new(col.width(), ui_size::COMPOSER_FIELD_ROW));
+            changed |= self.recipient_row(ui, &t, bcc_rect, ComposerFocus::Bcc);
+            ui.painter().hline(col.x_range(), bcc_rect.max.y, hairline(&t));
+            y = bcc_rect.max.y;
+        }
+        if let Some(error) = &recipient_error {
+            let error_rect = Rect::from_min_size(pos2(col.min.x, y), Vec2::new(col.width(), 20.0));
+            ui.scope_builder(UiBuilder::new().max_rect(error_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+                ui.add_space(ui_size::COMPOSER_FIELD_LABEL);
+                ui.add(egui::Label::new(typography::text(Role::Caption, error.as_str(), t.danger)).truncate());
+            });
+            y = error_rect.max.y;
+        }
+
+        let subject_rect = Rect::from_min_size(pos2(col.min.x, y), Vec2::new(col.width(), ui_size::COMPOSER_SUBJECT_ROW));
+        changed |= self.subject_row(ui, &t, subject_rect);
+        ui.painter().hline(col.x_range(), subject_rect.max.y, hairline(&t));
+        y = subject_rect.max.y;
+
+        if !self.pgp_keys.is_empty() {
+            let pgp_rect = Rect::from_min_size(pos2(col.min.x, y), Vec2::new(col.width(), ui_size::COMPOSER_PGP_ROW));
+            self.pgp_bar(ui, &t, pgp_rect);
+            ui.painter().hline(col.x_range(), pgp_rect.max.y, hairline(&t));
+            y = pgp_rect.max.y;
+        }
+
+        let toolbar_rect = Rect::from_min_size(pos2(col.min.x, y), Vec2::new(col.width(), ui_size::COMPOSER_TOOLBAR));
+        self.formatting_bar(ui, &t, toolbar_rect, now, &mut response);
+        ui.painter().hline(col.x_range(), toolbar_rect.max.y, hairline_soft(&t));
+        let body_top = toolbar_rect.max.y + 1.0;
+
+        // Reserve bottom strips inside the column before allocating the body scroll area.
+        let mut cursor_bottom = col.max.y;
+        let warning_height = if warnings.is_empty() { 0.0 } else { 28.0 };
+        let warning_rect = if warning_height > 0.0 {
+            let bottom = (cursor_bottom - space::SM).max(body_top);
+            let top = (bottom - warning_height).max(body_top);
+            cursor_bottom = top;
+            Some(Rect::from_min_max(pos2(col.min.x, top), pos2(col.max.x, bottom)))
+        } else {
+            None
+        };
+
+        let strip_height = self.attachment_strip_height(ui, &t, col.width());
+        let strip_rect = if strip_height > 0.0 {
+            let top = (cursor_bottom - strip_height).max(body_top);
+            let rect = Rect::from_min_max(pos2(col.min.x, top), pos2(col.max.x, cursor_bottom));
+            cursor_bottom = top;
+            Some(rect)
+        } else {
+            None
+        };
+
+        let body_rect = Rect::from_min_max(pos2(col.min.x, body_top), pos2(col.max.x, cursor_bottom.max(body_top)));
+        if body_rect.height() > 0.0 {
+            changed |= self.body_field(ui, &t, body_rect);
+        }
+
+        if let Some(rect) = strip_rect {
+            let content_rect =
+                Rect::from_min_max(pos2(rect.min.x, rect.min.y + space::SM), pos2(rect.max.x, (rect.max.y - space::SM).max(rect.min.y + space::SM)));
+            ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
                 self.attachment_section(ui, &t, &mut response);
             });
+        }
+
+        if let Some(rect) = warning_rect {
+            warning_strip(ui, &t, rect, &warnings);
         }
 
         self.footer(ui, &t, footer_rect, addresses_ok, send_ready, &mut response);
@@ -466,102 +576,48 @@ impl<'a> Composer<'a> {
     }
 
     fn header(&mut self, ui: &mut Ui, t: &Tokens, rect: Rect, response: &mut ComposerResponse) {
-        let title_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), ui_size::COMPOSER_HEADER));
-        ui.scope_builder(UiBuilder::new().max_rect(title_rect), |ui| {
-            Sides::new().height(ui_size::COMPOSER_HEADER).show(
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            Sides::new().height(rect.height()).show(
                 ui,
                 |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(icons::icon(self.state.mode.icon(), ui_size::ICON_LG, t.gold_ink));
-                        ui.add_space(space::SM);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(typography::strong(Role::Emphasis, self.state.mode.title(), t.text));
-                            let (subtitle, color) = if let Some(error) = &self.state.save_error {
-                                (format!("Non salvata · {error}"), t.danger)
-                            } else if let Some(notice) = &self.state.notice {
-                                (notice.clone(), t.danger)
-                            } else if self.state.dirty {
-                                ("Modifiche non salvate".to_owned(), t.text_faint)
-                            } else if let Some(at) = &self.state.saved_at {
-                                (format!("Bozza salvata alle {at}"), t.text_faint)
-                            } else {
-                                ("Bozza · salvataggio automatico".to_owned(), t.text_faint)
-                            };
-                            ui.add(egui::Label::new(typography::text(Role::Caption, subtitle, color)).truncate());
-                        });
-                    });
+                    let (status, color) = if let Some(error) = &self.state.save_error {
+                        (format!("Non salvata · {error}"), t.danger)
+                    } else if let Some(notice) = &self.state.notice {
+                        (notice.clone(), t.danger)
+                    } else if self.state.dirty {
+                        ("Modifiche non salvate".to_owned(), t.text_faint)
+                    } else if let Some(at) = &self.state.saved_at {
+                        (format!("Salvata alle {at}"), t.text_faint)
+                    } else {
+                        (String::new(), t.text_faint)
+                    };
+                    let label = ui.add(egui::Label::new(typography::text(Role::Caption, status, color)).truncate());
+                    #[cfg(test)]
+                    crate::app::probe::composer_footer_state(ui, label.rect);
+                    #[cfg(not(test))]
+                    let _ = label;
                 },
                 |ui| {
-                    if IconButton::new(icons::CLOSE, "Chiudi e conserva la bozza").show(ui).clicked() {
+                    ui.spacing_mut().item_spacing.x = space::XS;
+                    // Sides lays out the right closure right-to-left, so Close comes first to stay outermost.
+                    if IconButton::new(icons::CLOSE, "Chiudi e conserva la bozza").size(IconButtonSize::Md).show(ui).clicked() {
                         response.close = true;
+                    }
+                    let (glyph, label) =
+                        if self.state.expanded { (icons::ARROWS_IN, "Riduci compositore") } else { (icons::ARROWS_OUT, "Espandi compositore") };
+                    if IconButton::new(glyph, label).size(IconButtonSize::Md).show(ui).clicked() {
+                        self.state.expanded = !self.state.expanded;
+                    }
+                    let discard = IconButton::new(icons::TRASH, "Scarta bozza").size(IconButtonSize::Md).show(ui);
+                    #[cfg(test)]
+                    crate::app::probe::composer_cancel(ui, discard.rect);
+                    if discard.clicked() {
+                        response.discard = true;
                     }
                 },
             );
         });
-
-        let rule_y = title_rect.bottom() + space::XS;
-        ui.painter().hline(rect.x_range(), rule_y, Stroke::new(1.0, t.border));
-        let account_rect = Rect::from_min_size(pos2(rect.min.x, rule_y + 1.0 + space::SM), Vec2::new(rect.width(), ui_size::COMPOSER_ACCOUNT_ROW));
-        ui.scope_builder(UiBuilder::new().max_rect(account_rect), |ui| {
-            ui.horizontal(|ui| {
-                ui.add_sized([24.0, ui_size::COMPOSER_ACCOUNT_ROW], egui::Label::new(typography::text(Role::Meta, "Da", t.text_faint)));
-                if self.identities.is_empty() && self.state.sender.is_none() {
-                    ui.add(
-                        egui::Label::new(typography::text(Role::Meta, format!("{} <{}>", self.account.name, self.account.email), t.text_muted))
-                            .truncate(),
-                    );
-                    return;
-                }
-                let selected = self.state.sender.as_deref();
-                let selected_identity = selected.and_then(|email| self.identities.iter().find(|identity| identity.email.eq_ignore_ascii_case(email)));
-                let stale = selected.is_some() && selected_identity.is_none();
-                let label = selected_identity.map_or_else(
-                    || {
-                        if let Some(sender) = selected.filter(|_| stale) {
-                            format!("{sender} · mittente non disponibile")
-                        } else {
-                            format!("{} <{}>", self.account.name, self.account.email)
-                        }
-                    },
-                    |identity| format!("{} <{}>", identity.name, identity.email),
-                );
-                let mut chosen = None;
-                let combo = egui::ComboBox::from_id_salt(("composer-from", self.state.session))
-                    .selected_text(label)
-                    .width((ui.available_width() - 8.0).max(160.0))
-                    .show_ui(ui, |ui| {
-                        if stale && let Some(sender) = selected {
-                            ui.label(typography::text(Role::Caption, format!("{sender} non è più configurato"), t.text_faint));
-                            ui.separator();
-                        }
-                        if ui.selectable_label(selected.is_none(), format!("{} <{}>", self.account.name, self.account.email)).clicked() {
-                            chosen = Some(None);
-                        }
-                        for identity in self.identities {
-                            if ui
-                                .selectable_label(
-                                    selected.is_some_and(|email| email.eq_ignore_ascii_case(&identity.email)),
-                                    format!("{} <{}>", identity.name, identity.email),
-                                )
-                                .clicked()
-                            {
-                                chosen = Some(Some(identity.email.clone()));
-                            }
-                        }
-                    });
-                #[cfg(test)]
-                crate::app::probe::composer_from(ui, combo.response.rect);
-                #[cfg(not(test))]
-                let _ = combo;
-                if let Some(chosen) = chosen
-                    && chosen.as_deref() != selected
-                {
-                    let now = ui.input(|input| input.time);
-                    self.change_sender(chosen, now);
-                }
-            });
-        });
+        ui.painter().hline(rect.x_range(), rect.max.y, hairline_soft(t));
     }
 
     /// Switch the From address and carry the conventional signature with it. Text after the old
@@ -594,76 +650,208 @@ impl<'a> Composer<'a> {
         }
     }
 
-    fn recipient_field(&mut self, ui: &mut Ui, t: &Tokens, label: &str, field: ComposerFocus, icon: &'static str) -> bool {
-        let (text, hint) = match field {
-            ComposerFocus::To => (&mut self.state.to, "nome@esempio.it, altro@esempio.it"),
-            ComposerFocus::Cc => (&mut self.state.cc, "Cc"),
-            ComposerFocus::Bcc => (&mut self.state.bcc, "Bcc"),
+    fn da_row(&mut self, ui: &mut Ui, t: &Tokens, row: Rect) {
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            row_label(ui, t, "Da");
+            let selected = self.state.sender.as_deref();
+            let selected_identity = selected.and_then(|email| self.identities.iter().find(|identity| identity.email.eq_ignore_ascii_case(email)));
+            let stale = selected.is_some() && selected_identity.is_none();
+            let label = selected_identity.map_or_else(
+                || {
+                    if let Some(sender) = selected.filter(|_| stale) {
+                        format!("{sender} · mittente non disponibile")
+                    } else {
+                        format!("{} <{}>", self.account.name, self.account.email)
+                    }
+                },
+                |identity| format!("{} <{}>", identity.name, identity.email),
+            );
+            let mut chosen = None;
+            let combo = egui::ComboBox::from_id_salt(("composer-from", self.state.session))
+                .selected_text(label)
+                .width(ui.available_width().max(160.0))
+                .show_ui(ui, |ui| {
+                    if stale && let Some(sender) = selected {
+                        ui.label(typography::text(Role::Caption, format!("{sender} non è più configurato"), t.text_faint));
+                        ui.separator();
+                    }
+                    if ui.selectable_label(selected.is_none(), format!("{} <{}>", self.account.name, self.account.email)).clicked() {
+                        chosen = Some(None);
+                    }
+                    for identity in self.identities {
+                        if ui
+                            .selectable_label(
+                                selected.is_some_and(|email| email.eq_ignore_ascii_case(&identity.email)),
+                                format!("{} <{}>", identity.name, identity.email),
+                            )
+                            .clicked()
+                        {
+                            chosen = Some(Some(identity.email.clone()));
+                        }
+                    }
+                });
+            #[cfg(test)]
+            crate::app::probe::composer_from(ui, combo.response.rect);
+            #[cfg(not(test))]
+            let _ = combo;
+            if let Some(chosen) = chosen
+                && chosen.as_deref() != selected
+            {
+                let now = ui.input(|input| input.time);
+                self.change_sender(chosen, now);
+            }
+        });
+    }
+
+    fn recipient_row(&mut self, ui: &mut Ui, t: &Tokens, row: Rect, field: ComposerFocus) -> bool {
+        let label = match field {
+            ComposerFocus::To => "A",
+            ComposerFocus::Cc => "Cc",
+            ComposerFocus::Bcc => "Bcc",
             ComposerFocus::Subject | ComposerFocus::Body => return false,
         };
-        let salt = match field {
-            ComposerFocus::To => ("composer-to", self.state.session),
-            ComposerFocus::Cc => ("composer-cc", self.state.session),
-            ComposerFocus::Bcc => ("composer-bcc", self.state.session),
-            ComposerFocus::Subject | ComposerFocus::Body => ("composer-field", self.state.session),
+        let hint = match field {
+            ComposerFocus::To => "nome@esempio.it, altro@esempio.it",
+            ComposerFocus::Cc => "Cc",
+            ComposerFocus::Bcc => "Bcc",
+            ComposerFocus::Subject | ComposerFocus::Body => "",
         };
-        ui.horizontal(|ui| {
-            ui.add_sized([24.0, ui_size::CONTROL], egui::Label::new(typography::text(Role::Meta, label, t.text_faint)));
-            let hide = matches!(field, ComposerFocus::Cc | ComposerFocus::Bcc);
-            // The A row also carries the Cc and Bcc reveal buttons to its right. Reserving only
-            // their label width let the row grow past the 640 pt card and shifted the whole modal.
-            let reserved = 112.0;
-            let mut input = TextField::new(text, hint)
-                .id_salt(salt)
-                .icon(icon)
-                .width((ui.available_width() - reserved).max(120.0))
-                .focus(self.state.focus == Some(field));
-            if let Some(fetch) = self.correspondents.as_mut() {
-                input = input.suggestions(&mut self.state.suggest, fetch);
+
+        let mut trailing_width = 0.0_f32;
+        if field == ComposerFocus::To {
+            if !self.state.show_cc {
+                trailing_width += ghost_sm_width(ui, t, "Cc") + space::XS;
             }
-            let field_response = input.show(ui);
-            if hide {
-                let empty = text.trim().is_empty();
-                if IconButton::new(icons::CLOSE, if empty { "Nascondi campo" } else { "Svuota il campo per nasconderlo" })
-                    .size(IconButtonSize::Sm)
-                    .enabled(empty)
-                    .show(ui)
-                    .clicked()
-                {
-                    match field {
-                        ComposerFocus::Cc => self.state.show_cc = false,
-                        ComposerFocus::Bcc => self.state.show_bcc = false,
-                        _ => {}
-                    }
-                }
+            if !self.state.show_bcc {
+                trailing_width += ghost_sm_width(ui, t, "Bcc") + space::XS;
             }
+        } else if matches!(field, ComposerFocus::Cc | ComposerFocus::Bcc) {
+            trailing_width += 24.0 + space::XS;
+        }
+
+        let mut changed = false;
+        let mut clicked_link = None;
+        let mut hide_clicked = false;
+
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            row_label(ui, t, label);
+
+            let input_width = (ui.available_width() - trailing_width).max(40.0);
+            changed = self.edit_singleline(ui, t, field, hint, Role::BodySmall, input_width);
+
+            ui.spacing_mut().item_spacing.x = space::XS;
             if field == ComposerFocus::To {
                 if !self.state.show_cc && Button::ghost("Cc").size(ButtonSize::Sm).show(ui).clicked() {
-                    self.state.show_cc = true;
-                    self.state.focus = Some(ComposerFocus::Cc);
+                    clicked_link = Some(ComposerFocus::Cc);
                 }
                 if !self.state.show_bcc && Button::ghost("Bcc").size(ButtonSize::Sm).show(ui).clicked() {
-                    self.state.show_bcc = true;
-                    self.state.focus = Some(ComposerFocus::Bcc);
+                    clicked_link = Some(ComposerFocus::Bcc);
                 }
+            } else if matches!(field, ComposerFocus::Cc | ComposerFocus::Bcc) {
+                let empty = match field {
+                    ComposerFocus::Cc => self.state.cc.trim().is_empty(),
+                    ComposerFocus::Bcc => self.state.bcc.trim().is_empty(),
+                    _ => true,
+                };
+                let tip = if empty { "Nascondi campo" } else { "Svuota il campo per nasconderlo" };
+                let (_, activated) = compact_icon_button(ui, t, icons::CLOSE, tip, 24.0, empty);
+                hide_clicked = activated;
             }
-            field_response.changed()
+        });
+
+        if let Some(link_field) = clicked_link {
+            match link_field {
+                ComposerFocus::Cc => self.state.show_cc = true,
+                ComposerFocus::Bcc => self.state.show_bcc = true,
+                _ => {}
+            }
+            self.state.focus = Some(link_field);
+        }
+        if hide_clicked {
+            match field {
+                ComposerFocus::Cc => self.state.show_cc = false,
+                ComposerFocus::Bcc => self.state.show_bcc = false,
+                _ => {}
+            }
+        }
+        changed
+    }
+
+    fn subject_row(&mut self, ui: &mut Ui, t: &Tokens, row: Rect) -> bool {
+        ui.scope_builder(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)), |ui| {
+            self.edit_singleline(ui, t, ComposerFocus::Subject, "Oggetto", Role::Section, ui.available_width())
         })
         .inner
+    }
+
+    fn edit_singleline(&mut self, ui: &mut Ui, t: &Tokens, field: ComposerFocus, hint: &str, role: Role, width: f32) -> bool {
+        let allow_suggest = matches!(field, ComposerFocus::To | ComposerFocus::Cc | ComposerFocus::Bcc);
+        let session = self.state.session;
+        let focus = self.state.focus == Some(field);
+        let salt = match field {
+            ComposerFocus::To => ("composer-to", session),
+            ComposerFocus::Cc => ("composer-cc", session),
+            ComposerFocus::Bcc => ("composer-bcc", session),
+            ComposerFocus::Subject => ("composer-subject", session),
+            ComposerFocus::Body => ("composer-field", session),
+        };
+        let mut state = if allow_suggest { Some(&mut self.state.suggest) } else { None };
+        let mut fetch = if allow_suggest { self.correspondents.as_deref_mut() } else { None };
+        let text = match field {
+            ComposerFocus::To => &mut self.state.to,
+            ComposerFocus::Cc => &mut self.state.cc,
+            ComposerFocus::Bcc => &mut self.state.bcc,
+            ComposerFocus::Subject => &mut self.state.subject,
+            ComposerFocus::Body => return false,
+        };
+        let mut key_caret: Option<usize> = None;
+        if let (Some(suggest_state), Some(fetch)) = (state.as_mut(), fetch.as_mut()) {
+            key_caret = suggest::keys(ui.ctx(), suggest_state)
+                .and_then(|action| suggest::prepare(text, suggest_state, Some(action), text.len(), 0, suggest::TokenMode::Recipient, fetch));
+        }
+        let edit = TextEdit::singleline(text)
+            .id_salt(salt)
+            .hint_text(hint)
+            .font(role.font())
+            .text_color(t.text)
+            .frame(Frame::NONE)
+            .desired_width(width)
+            .margin(Margin::ZERO);
+        let mut output = edit.show(ui);
+        let caret = output.cursor_range.map_or(text.chars().count(), |range| range.primary.index.0);
+        let response = output.response.response;
+        if focus {
+            response.request_focus();
+        }
+        if let (Some(suggest_state), Some(fetch)) = (state.as_mut(), fetch.as_mut()) {
+            let byte = suggest::caret_byte(text, caret);
+            if key_caret.is_none() {
+                suggest::prepare(text, suggest_state, None, text.len(), byte, suggest::TokenMode::Recipient, fetch);
+            }
+            let chosen = suggest::clicked(ui, response.id, response.rect, text, suggest_state, byte, suggest::TokenMode::Recipient);
+            if let Some(next) = key_caret.or(chosen) {
+                output.state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(next))));
+                output.state.store(ui.ctx(), response.id);
+                response.request_focus();
+            }
+        }
+        response.changed()
     }
 
     /// Signing and encryption are per-send choices, not draft fields: cancelling a draft leaves no
     /// key selected. The row disappears when the account has no keys, so it never offers a dead
     /// toggle.
-    fn pgp_bar(&mut self, ui: &mut Ui, t: &Tokens) {
+    fn pgp_bar(&mut self, ui: &mut Ui, t: &Tokens, rect: Rect) {
         if self.pgp_keys.is_empty() {
             return;
         }
         let keys = self.pgp_keys.to_vec();
         let has_secret = keys.iter().any(|key| key.has_secret);
-        let _row = ui.horizontal_wrapped(|ui| {
-            ui.label(icons::icon(icons::LOCK, 14.0, t.text_faint));
-            ui.add_space(space::XS);
+        ui.scope_builder(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = space::SM;
+            ui.label(icons::icon(icons::LOCK, ui_size::ICON_SM, t.text_faint));
             if has_secret {
                 let selected = self
                     .state
@@ -678,11 +866,12 @@ impl<'a> Composer<'a> {
                     }
                 });
             } else {
-                ui.label(typography::text(Role::Meta, "Nessuna chiave privata per firmare", t.text_faint));
+                ui.label(typography::text(Role::Secondary, "Nessuna chiave privata per firmare", t.text_faint));
             }
             let count = self.state.pgp_encrypt.len();
             let label = if count == 0 { "Cifra".to_owned() } else { format!("Cifra · {count}") };
-            ui.menu_button(label, |ui| {
+            let button = Button::ghost(label.as_str()).size(ButtonSize::Sm).show(ui);
+            egui::Popup::menu(&button).frame(menu_frame(t)).width(220.0).show(|ui| {
                 for key in &keys {
                     let mut selected = self.state.pgp_encrypt.contains(&key.id);
                     if ui.checkbox(&mut selected, pgp_key_label(key)).changed() {
@@ -694,201 +883,200 @@ impl<'a> Composer<'a> {
                     }
                 }
             });
+            #[cfg(test)]
+            crate::app::probe::composer_pgp(ui, rect);
         });
-        #[cfg(test)]
-        crate::app::probe::composer_pgp(ui, _row.response.rect);
     }
 
-    fn formatting_bar(&mut self, ui: &mut Ui, t: &Tokens, now: f64, response: &mut ComposerResponse) {
+    fn formatting_bar(&mut self, ui: &mut Ui, t: &Tokens, toolbar_rect: Rect, now: f64, response: &mut ComposerResponse) {
         let mut action = None;
-        Frame::new().fill(t.panel_alt).corner_radius(radius::CONTROL).inner_margin(Margin::symmetric(inset::XS, inset::XS)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if IconButton::new(icons::TEXT_BOLD, "Grassetto (Markdown)").size(IconButtonSize::Sm).show(ui).clicked() {
-                    action = Some(FormatAction::Bold);
-                }
-                if IconButton::new(icons::TEXT_ITALIC, "Corsivo (Markdown)").size(IconButtonSize::Sm).show(ui).clicked() {
-                    action = Some(FormatAction::Italic);
-                }
-                ui.add_space(space::XS);
-                if IconButton::new(icons::LIST_BULLETS, "Elenco puntato").size(IconButtonSize::Sm).show(ui).clicked() {
-                    action = Some(FormatAction::Bullet);
-                }
-                if IconButton::new(icons::QUOTES, "Citazione").size(IconButtonSize::Sm).show(ui).clicked() {
-                    action = Some(FormatAction::Quote);
-                }
-                if IconButton::new(icons::LINK, "Inserisci link").size(IconButtonSize::Sm).show(ui).clicked() {
-                    action = Some(FormatAction::Link);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.state.body_format == BodyFormat::Html {
-                        let preview = IconButton::new(icons::EYE, "Anteprima HTML").size(IconButtonSize::Sm).show(ui);
-                        #[cfg(test)]
-                        crate::app::probe::composer_preview_button(ui, preview.rect);
-                        if preview.clicked() {
-                            response.preview = true;
-                        }
-                    }
-                    let format = match self.state.body_format {
-                        BodyFormat::Plain => "Testo",
-                        BodyFormat::Html => "HTML",
-                    };
-                    if Button::ghost(format).size(ButtonSize::Sm).show(ui).clicked() {
-                        self.state.body_format = match self.state.body_format {
-                            BodyFormat::Plain => BodyFormat::Html,
-                            BodyFormat::Html => BodyFormat::Plain,
-                        };
-                        self.state.body_format_explicit = true;
-                        self.state.touch(now);
-                    }
-                    if !self.templates.is_empty() {
-                        ui.menu_button(format!("{} Modelli", icons::TEMPLATE), |ui| {
-                            for template in self.templates {
-                                if ui.button(&template.name).clicked() {
-                                    response.insert_template = Some(template.id.clone());
-                                    ui.close();
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Inserisci un modello locale");
-                    }
-                    ui.label(typography::text(Role::Caption, "Formattazione", t.text_faint))
-                        .on_hover_text("Scrivi in Markdown: **grassetto**, *corsivo*, elenchi puntati, citazioni e link");
-                });
-            });
+        let inline_reason = if self.demo {
+            "La modalità demo non allega file: le immagini inline richiedono un account su un archivio locale"
+        } else {
+            "Questo account non ha un archivio locale: riapri Postino su un archivio per inserire immagini"
+        };
+        ui.scope_builder(UiBuilder::new().max_rect(toolbar_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(space::XS, space::XS);
+            if IconButton::new(icons::TEXT_BOLD, "Grassetto (Markdown)").size(IconButtonSize::Sm).show(ui).clicked() {
+                action = Some(FormatAction::Bold);
+            }
+            if IconButton::new(icons::TEXT_ITALIC, "Corsivo (Markdown)").size(IconButtonSize::Sm).show(ui).clicked() {
+                action = Some(FormatAction::Italic);
+            }
+            if IconButton::new(icons::TEXT_STRIKETHROUGH, "Barrato (Markdown)").size(IconButtonSize::Sm).show(ui).clicked() {
+                action = Some(FormatAction::Strikethrough);
+            }
+            toolbar_divider(ui, t);
+            if IconButton::new(icons::LIST_BULLETS, "Elenco puntato").size(IconButtonSize::Sm).show(ui).clicked() {
+                action = Some(FormatAction::Bullet);
+            }
+            if IconButton::new(icons::LIST_CHECKS, "Elenco attività").size(IconButtonSize::Sm).show(ui).clicked() {
+                action = Some(FormatAction::Checklist);
+            }
+            if IconButton::new(icons::QUOTES, "Citazione").size(IconButtonSize::Sm).show(ui).clicked() {
+                action = Some(FormatAction::Quote);
+            }
+            toolbar_divider(ui, t);
+            if IconButton::new(icons::LINK, "Inserisci link").size(IconButtonSize::Sm).show(ui).clicked() {
+                action = Some(FormatAction::Link);
+            }
+            if IconButton::new(icons::TABLE, "Inserisci tabella").size(IconButtonSize::Sm).show(ui).clicked() {
+                action = Some(FormatAction::Table);
+            }
+            let inline_clicked = ui
+                .scope(|ui| {
+                    ui.set_opacity(if self.attachments_available { 1.0 } else { 0.38 });
+                    IconButton::new(icons::IMAGE, "Inserisci immagine inline")
+                        .size(IconButtonSize::Sm)
+                        .enabled(self.attachments_available)
+                        .disabled_reason(inline_reason)
+                        .show(ui)
+                        .clicked()
+                })
+                .inner;
+            if inline_clicked {
+                response.attach_inline_image = true;
+            }
         });
         if let Some(action) = action {
             self.state.apply_format(action, now);
         }
     }
 
-    fn body_field(&mut self, ui: &mut Ui, t: &Tokens) -> bool {
-        let frame = Frame::new()
-            .fill(t.field)
-            .stroke(Stroke::new(1.0, t.border))
-            .corner_radius(radius::CONTROL)
-            .inner_margin(Margin::symmetric(inset::LG, inset::SM))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // The body grows with the text and the modal body scrolls; a second scroll area
-                // inside the editor would trap the wheel at 980×600.
-                let body_salt = ("composer-body", self.state.session);
-                let body_id = ui.make_persistent_id(body_salt);
-                let edit = TextEdit::multiline(&mut self.state.body)
-                    .id_salt(body_salt)
-                    .hint_text("Scrivi il messaggio…")
-                    .font(FontId::new(type_size::BODY_SMALL, FontFamily::Proportional))
-                    .text_color(t.text)
-                    .frame(Frame::NONE)
-                    .desired_width(f32::INFINITY)
-                    .min_size(Vec2::new(0.0, ui_size::COMPOSER_BODY_MIN))
-                    .margin(Margin::ZERO);
-                let mut output = edit.show(ui);
-                self.state.body_selection = output.cursor_range.map(|range| {
-                    let range = range.as_sorted_char_range();
-                    (range.start.0, range.end.0)
+    fn body_field(&mut self, ui: &mut Ui, t: &Tokens, rect: Rect) -> bool {
+        let mut changed = false;
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            ui.spacing_mut().scroll = tokens::scroll_style();
+            let scroll = egui::ScrollArea::vertical()
+                .id_salt(("composer-body-scroll", self.state.session))
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let body_salt = ("composer-body", self.state.session);
+                    let body_id = ui.make_persistent_id(body_salt);
+                    let edit = TextEdit::multiline(&mut self.state.body)
+                        .id_salt(body_salt)
+                        .hint_text("Scrivi il messaggio…")
+                        .font(Role::Body.font())
+                        .text_color(t.text)
+                        .frame(Frame::NONE)
+                        .desired_width(f32::INFINITY)
+                        .min_size(Vec2::new(0.0, rect.height().max(0.0)))
+                        .margin(Margin { left: 0, right: 0, top: inset::XL, bottom: inset::XL });
+                    let mut output = edit.show(ui);
+                    self.state.body_selection = output.cursor_range.map(|range| {
+                        let range = range.as_sorted_char_range();
+                        (range.start.0, range.end.0)
+                    });
+                    if let Some((start, end)) = self.state.pending_selection.take() {
+                        let range = CCursorRange::two(CCursor::new(start), CCursor::new(end));
+                        output.state.cursor.set_char_range(Some(range));
+                        output.state.store(ui.ctx(), body_id);
+                        output.response.request_focus();
+                        self.state.body_selection = Some((start, end));
+                    }
+                    if self.state.focus == Some(ComposerFocus::Body) {
+                        output.response.request_focus();
+                    }
+                    changed = output.response.changed();
                 });
-                if let Some((start, end)) = self.state.pending_selection.take() {
-                    let range = CCursorRange::two(CCursor::new(start), CCursor::new(end));
-                    output.state.cursor.set_char_range(Some(range));
-                    output.state.store(ui.ctx(), body_id);
-                    output.response.request_focus();
-                    self.state.body_selection = Some((start, end));
-                }
-                if self.state.focus == Some(ComposerFocus::Body) {
-                    output.response.request_focus();
-                }
-                (output.response.changed(), output.response.has_focus())
-            });
-        let (changed, has_focus) = frame.inner;
-        if has_focus {
-            tokens::paint_focus_ring(ui, frame.response.rect, radius::CONTROL, t);
-        }
+            #[cfg(test)]
+            crate::app::probe::composer_scroll(ui, scroll.state.offset.y, scroll.inner_rect, scroll.content_size);
+            #[cfg(not(test))]
+            let _ = scroll;
+        });
         changed
     }
 
-    /// The pinned attachment strip height. Two rows fit; more scroll inside the strip. An empty
-    /// composer with a usable picker shows a one-line hint; the demo shows nothing because its
-    /// disabled button already carries the reason.
-    fn attachment_strip_height(&self) -> f32 {
+    /// The attachment strip height. It is zero when there are no attachments: there is no
+    /// permanent drop-hint stealing space from the writing canvas.
+    fn attachment_strip_height(&self, ui: &Ui, t: &Tokens, width: f32) -> f32 {
         if self.state.attachments.is_empty() {
-            if self.attachments_available { 32.0 } else { 0.0 }
-        } else {
-            // Header + total + two content-sized rows + the small tail.
-            144.0
+            return 0.0;
         }
+        let available = width.max(160.0);
+        let summary = attachment_summary(&self.state.attachments);
+        let summary_width = crate::ui::widgets::layout(ui, &summary, &Role::Caption.font(), t.text_muted).size().x;
+        let mut widths = vec![summary_width];
+        for attachment in &self.state.attachments {
+            let inline = self.state.body.contains(&format!("cid:{}", attachment.id));
+            let (chip_width, _) = attachment_chip_metrics(ui, t, attachment, inline);
+            widths.push(chip_width);
+        }
+        let mut rows = 1usize;
+        let mut used = 0.0_f32;
+        let spacing_x = space::SM;
+        for item_width in widths {
+            if used > 0.0 && used + spacing_x + item_width > available {
+                rows += 1;
+                used = item_width;
+            } else {
+                if used > 0.0 {
+                    used += spacing_x;
+                }
+                used += item_width;
+            }
+        }
+        let chip_height = ui_size::COMPOSER_CHIP_HEIGHT;
+        let content_height = rows as f32 * chip_height + rows.saturating_sub(1) as f32 * space::XS;
+        space::SM + content_height + space::SM
     }
 
-    fn attachment_section(&mut self, ui: &mut Ui, t: &Tokens, response: &mut ComposerResponse) -> bool {
-        ui.add_space(space::XS);
-        if !self.state.attachments.is_empty() {
-            SectionHeader::new("ALLEGATI").count(self.state.attachments.len()).show(ui);
-            let total = self.state.attachments.iter().map(|attachment| attachment.size).sum::<u64>();
-            ui.label(typography::mono(
-                format!("{} · {}", plural_attachments(self.state.attachments.len()), format_size_it(total)),
-                9.5,
-                t.text_muted,
-            ));
-            ScrollArea::vertical().max_height(ui_size::ATTACHMENT_LIST_MAX).auto_shrink([false, true]).show(ui, |ui| {
-                let mut remove = None;
-                for attachment in &self.state.attachments {
-                    Frame::new().fill(t.panel_alt).corner_radius(radius::CONTROL).inner_margin(Margin::symmetric(inset::SM, inset::XS)).show(
-                        ui,
-                        |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(icons::icon(icons::PAPERCLIP, ui_size::ICON_SM, t.text_muted));
-                                let name = ui.add(egui::Label::new(typography::text(Role::Caption, attachment.filename.as_str(), t.text)).truncate());
-                                name.on_hover_text(attachment.filename.as_str());
-                                ui.label(typography::mono(attachment.mime.as_str(), 9.0, t.text_faint));
-                                ui.label(typography::mono(format_size_it(attachment.size), 9.5, t.text_faint));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let button = IconButton::new(icons::CLOSE, "Rimuovi allegato").size(IconButtonSize::Sm).show(ui);
-                                    #[cfg(test)]
-                                    crate::app::probe::composer_attachment_remove(ui, &attachment.id, button.rect);
-                                    #[cfg(test)]
-                                    crate::app::probe::composer_attachment_remove_id(ui, &attachment.id, button.id);
-                                    #[cfg(test)]
-                                    crate::app::probe::composer_attachment_remove_clicked(ui, &attachment.id, button.clicked());
-                                    if button.clicked() {
-                                        remove = Some(attachment.id.clone());
-                                    }
-                                });
-                            });
-                        },
-                    );
-                }
-                if let Some(id) = remove {
-                    response.remove_attachment = Some(id);
-                }
+    fn attachment_section(&mut self, ui: &mut Ui, t: &Tokens, response: &mut ComposerResponse) {
+        if self.state.attachments.is_empty() {
+            return;
+        }
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(space::SM, space::XS);
+            let summary = attachment_summary(&self.state.attachments);
+            let summary_width = crate::ui::widgets::layout(ui, &summary, &Role::Caption.font(), t.text_muted).size().x;
+            ui.add_sized([summary_width, ui_size::COMPOSER_CHIP_HEIGHT], |ui: &mut Ui| {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(typography::text(Role::Caption, summary, t.text_muted))).inner
             });
+            for attachment in &self.state.attachments {
+                let inline = self.state.body.contains(&format!("cid:{}", attachment.id));
+                let (chip_width, name_width) = attachment_chip_metrics(ui, t, attachment, inline);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(chip_width, ui_size::COMPOSER_CHIP_HEIGHT), egui::Sense::hover());
+                ui.painter().rect_filled(rect, egui::CornerRadius::same(radius::CONTROL), t.panel_alt);
+                ui.painter().rect_stroke(rect, egui::CornerRadius::same(radius::CONTROL), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+                let inner = rect.shrink2(Vec2::new(space::SM, space::XXS));
+                ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)), |ui| {
+                    ui.spacing_mut().item_spacing.x = space::XS;
+                    ui.label(icons::icon(if inline { icons::IMAGE } else { icons::PAPERCLIP }, 12.0, if inline { t.gold_ink } else { t.text_muted }));
+                    let name = ui.add_sized(
+                        [name_width, 18.0],
+                        egui::Label::new(typography::text(Role::Secondary, attachment.filename.as_str(), t.text)).truncate(),
+                    );
+                    name.on_hover_text(attachment.filename.as_str());
+                    ui.label(typography::text(Role::Caption, format_size_it(attachment.size), t.text_faint));
+                    if inline {
+                        ui.label(typography::text(Role::Caption, "inline", t.gold_ink)).on_hover_text("Immagine referenziata nel corpo con cid:");
+                    }
+                    let (button, activated) = compact_icon_button(ui, t, icons::CLOSE, "Rimuovi allegato", 20.0, true);
+                    #[cfg(test)]
+                    crate::app::probe::composer_attachment_remove(ui, &attachment.id, button.rect);
+                    #[cfg(test)]
+                    crate::app::probe::composer_attachment_remove_id(ui, &attachment.id, button.id);
+                    #[cfg(test)]
+                    crate::app::probe::composer_attachment_remove_clicked(ui, &attachment.id, activated || button.clicked());
+                    if activated || button.clicked() {
+                        remove = Some(attachment.id.clone());
+                    }
+                });
+            }
             if let Some(warning) = attachment_limit_warning(&self.state.attachments) {
                 ui.label(typography::text(Role::Caption, warning, t.danger));
             }
-        } else if self.attachments_available {
-            Frame::new()
-                .fill(t.panel_alt)
-                .stroke(Stroke::new(1.0, t.border))
-                .corner_radius(radius::CONTROL)
-                .inner_margin(Margin::symmetric(inset::LG, inset::SM))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(icons::icon(icons::PAPERCLIP, ui_size::ICON_SM, t.text_faint));
-                        ui.label(typography::text(
-                            Role::Caption,
-                            format!(
-                                "Trascina qui i file o usa Allega file · max {} per file, {MAX_DRAFT_ATTACHMENTS} allegati",
-                                format_size_it(MAX_ATTACHMENT_BYTES)
-                            ),
-                            t.text_faint,
-                        ));
-                    });
-                });
+        });
+        if let Some(id) = remove {
+            response.remove_attachment = Some(id);
         }
-        false
     }
 
     fn footer(&mut self, ui: &mut Ui, t: &Tokens, rect: Rect, addresses_ok: bool, send_ready: bool, response: &mut ComposerResponse) {
-        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, t.border));
+        ui.painter().hline(rect.x_range(), rect.top(), hairline_soft(t));
         let notice_text = self.state.notice.as_deref().unwrap_or(if self.send_available {
             SEND_NOTICE
         } else if self.demo {
@@ -896,102 +1084,222 @@ impl<'a> Composer<'a> {
         } else {
             "Nessun server SMTP configurato: questo account può solo ricevere."
         });
-        let notice_rect = Rect::from_min_size(pos2(rect.min.x, rect.top() + space::XS), Vec2::new(rect.width(), 14.0));
-        ui.scope_builder(UiBuilder::new().max_rect(notice_rect), |ui| {
-            let notice = ui.add(egui::Label::new(typography::text(Role::Caption, notice_text, t.text_muted)).truncate());
-            #[cfg(test)]
-            probe::send_notice(notice_text, notice.rect);
-            #[cfg(not(test))]
-            let _ = notice;
-        });
-        let row_rect = Rect::from_min_size(pos2(rect.min.x, notice_rect.bottom() + space::XS), Vec2::new(rect.width(), ui_size::CONTROL_LG));
-        // Two explicit columns. A `Sides` row lets the left group grow under the actions when the
-        // draft state is long; the footer then widens the whole card. The left column always ends
-        // before the right one, so the saved state truncates and Send stays visible.
-        let right_width = 350.0_f32.min(row_rect.width() * 0.62);
-        let right_rect = Rect::from_min_max(pos2(row_rect.right() - right_width, row_rect.top()), row_rect.max);
-        let left_rect = Rect::from_min_max(row_rect.min, pos2(row_rect.right() - right_width - space::SM, row_rect.bottom()));
-        ui.scope_builder(UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
-            let (text, color) = if let Some(error) = &self.state.save_error {
-                (format!("Bozza non salvata · {error}"), t.danger)
-            } else if self.state.dirty {
-                ("Salvataggio automatico in corso…".to_owned(), t.text_faint)
-            } else {
-                ("La bozza si salva da sola".to_owned(), t.text_faint)
-            };
-            let attach_reason = if self.attachments_available {
-                "Scegli uno o più file da allegare"
-            } else if self.demo {
-                "La modalità demo non ha un archivio locale: gli allegati reali richiedono un account"
-            } else {
-                "Questo account non ha un archivio locale: riapri Postino su un archivio per allegare file"
-            };
-            let attach = Button::new("Allega file")
-                .icon(icons::PAPERCLIP)
-                .size(ButtonSize::Sm)
-                .enabled(self.attachments_available)
-                .disabled_reason(attach_reason)
-                .show(ui);
-            #[cfg(test)]
-            crate::app::probe::composer_attach(ui, attach.rect, self.attachments_available);
-            #[cfg(test)]
-            crate::app::probe::composer_attach_id(ui, attach.id);
-            #[cfg(test)]
-            crate::app::probe::composer_attach_clicked(ui, attach.clicked());
-            if attach.clicked() {
-                response.pick_files = true;
-            }
-            let remaining = ui.available_width().max(0.0);
-            let state = ui.add_sized([remaining, ui_size::CONTROL_LG], egui::Label::new(typography::text(Role::Caption, text, color)).truncate());
-            #[cfg(test)]
-            crate::app::probe::composer_footer_state(ui, state.rect);
-            #[cfg(not(test))]
-            let _ = state;
-        });
-        ui.scope_builder(UiBuilder::new().max_rect(right_rect).layout(Layout::right_to_left(Align::Center)), |ui| {
-            let send_reason = if !self.send_available && self.demo {
-                DEMO_SEND_REASON
-            } else if !self.send_available {
-                NO_SMTP_SEND_REASON
-            } else if !addresses_ok {
-                "Controlla gli indirizzi: c'è un destinatario non valido"
-            } else if !send_ready {
-                "Aggiungi almeno un destinatario"
-            } else {
-                ""
-            };
-            let send_label = "Invia";
-            let send = Button::primary(send_label)
-                .icon(icons::SEND)
-                .shortcut("Ctrl+Invio")
-                .enabled(send_ready && self.send_available)
-                .disabled_reason(send_reason)
-                .show(ui);
-            #[cfg(test)]
-            crate::app::probe::composer_send(ui, send.rect);
-            if send.clicked() {
-                response.send = true;
-            }
-            ui.add_space(space::XS);
-            if Button::new("Salva bozza")
-                .icon(icons::SAVE)
-                .size(ButtonSize::Sm)
-                .enabled(addresses_ok)
-                .disabled_reason("Controlla gli indirizzi: c'è un destinatario non valido")
-                .show(ui)
-                .clicked()
-            {
-                response.save = true;
-            }
-            ui.add_space(space::XS);
-            let discard = Button::ghost("Scarta").size(ButtonSize::Sm).show(ui);
-            #[cfg(test)]
-            crate::app::probe::composer_cancel(ui, discard.rect);
-            if discard.clicked() {
-                response.discard = true;
-            }
+        #[cfg(not(test))]
+        let _ = notice_text;
+
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            Sides::new().height(rect.height()).show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = space::SM;
+                    let attach_reason = if self.attachments_available {
+                        "Scegli uno o più file da allegare"
+                    } else if self.demo {
+                        "La modalità demo non ha un archivio locale: gli allegati reali richiedono un account"
+                    } else {
+                        "Questo account non ha un archivio locale: riapri Postino su un archivio per allegare file"
+                    };
+                    let attach = Button::ghost("Allega")
+                        .icon(icons::PAPERCLIP)
+                        .size(ButtonSize::Md)
+                        .enabled(self.attachments_available)
+                        .disabled_reason(attach_reason)
+                        .show(ui);
+                    #[cfg(test)]
+                    crate::app::probe::composer_attach(ui, attach.rect, self.attachments_available);
+                    #[cfg(test)]
+                    crate::app::probe::composer_attach_id(ui, attach.id);
+                    #[cfg(test)]
+                    crate::app::probe::composer_attach_clicked(ui, attach.clicked());
+                    if attach.clicked() {
+                        response.pick_files = true;
+                    }
+
+                    let templates = self.templates;
+                    let templates_button = Button::ghost("Modelli")
+                        .icon(icons::TEMPLATE)
+                        .size(ButtonSize::Md)
+                        .enabled(!templates.is_empty())
+                        .disabled_reason("Nessun modello locale disponibile")
+                        .show(ui);
+                    egui::Popup::menu(&templates_button).frame(menu_frame(t)).width(220.0).show(|ui| {
+                        for template in templates {
+                            if Button::ghost(template.name.as_str()).size(ButtonSize::Sm).full_width().show(ui).clicked() {
+                                response.insert_template = Some(template.id.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+
+                    let preview = Button::ghost("Anteprima").icon(icons::EYE).size(ButtonSize::Md).show(ui);
+                    #[cfg(test)]
+                    crate::app::probe::composer_preview_button(ui, preview.rect);
+                    if preview.clicked() {
+                        response.preview = true;
+                    }
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = space::SM;
+                    let send_reason = if !self.send_available && self.demo {
+                        DEMO_SEND_REASON
+                    } else if !self.send_available {
+                        NO_SMTP_SEND_REASON
+                    } else if !addresses_ok {
+                        "Controlla gli indirizzi: c'è un destinatario non valido"
+                    } else if !send_ready {
+                        "Aggiungi almeno un destinatario"
+                    } else {
+                        ""
+                    };
+                    let send = Button::primary("Invia")
+                        .icon(icons::SEND)
+                        .size(ButtonSize::Md)
+                        .shortcut_hint("Ctrl+Invio")
+                        .enabled(send_ready && self.send_available)
+                        .disabled_reason(send_reason)
+                        .show(ui);
+                    #[cfg(test)]
+                    crate::app::probe::composer_send(ui, send.rect);
+                    #[cfg(test)]
+                    probe::send_notice(notice_text, send.rect);
+                    if send.clicked() {
+                        response.send = true;
+                    }
+
+                    let schedule_enabled = send_ready && self.send_available && addresses_ok;
+                    let schedule_reason = if !self.send_available && self.demo {
+                        DEMO_SEND_REASON
+                    } else if !self.send_available {
+                        NO_SMTP_SEND_REASON
+                    } else if !addresses_ok {
+                        "Controlla gli indirizzi: c'è un destinatario non valido"
+                    } else if !send_ready {
+                        "Aggiungi almeno un destinatario"
+                    } else {
+                        "Scegli quando inviare"
+                    };
+                    let schedule = IconButton::new(icons::SCHEDULE, "Programma invio")
+                        .size(IconButtonSize::Md)
+                        .enabled(schedule_enabled)
+                        .disabled_reason(schedule_reason)
+                        .show(ui);
+                    if schedule_enabled {
+                        let now_utc = self.now_utc;
+                        egui::Popup::menu(&schedule).frame(menu_frame(t)).width(190.0).show(|ui| {
+                            for (label, preset) in [
+                                ("Tra 1 ora", SchedulePreset::InOneHour),
+                                ("Domani alle 09:00", SchedulePreset::TomorrowNine),
+                                ("Lunedì alle 09:00", SchedulePreset::MondayNine),
+                            ] {
+                                if Button::ghost(label).size(ButtonSize::Sm).full_width().show(ui).clicked() {
+                                    response.schedule_at = Some(schedule_preset(preset, now_utc));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+
+                    if !self.send_available {
+                        let caption = if self.demo { "Modalità demo · invio disabilitato" } else { "SMTP non configurato" };
+                        ui.add(egui::Label::new(typography::text(Role::Caption, caption, t.text_faint)).truncate());
+                    }
+                },
+            );
         });
     }
+}
+
+fn hairline(t: &Tokens) -> Stroke {
+    Stroke::new(1.0, t.border)
+}
+
+fn hairline_soft(t: &Tokens) -> Stroke {
+    Stroke::new(1.0, t.border.gamma_multiply(0.55))
+}
+
+fn menu_frame(t: &Tokens) -> Frame {
+    Frame::new()
+        .fill(t.panel)
+        .stroke(Stroke::new(1.0, t.border))
+        .corner_radius(radius::CARD)
+        .inner_margin(Margin::symmetric(inset::XS, inset::XS))
+        .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 12, spread: 0, color: egui::Color32::from_black_alpha(48) })
+}
+
+fn row_label(ui: &mut Ui, t: &Tokens, label: &str) {
+    ui.add_sized([ui_size::COMPOSER_FIELD_LABEL, ui_size::COMPOSER_FIELD_ROW], |ui: &mut Ui| {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.add(egui::Label::new(typography::text(Role::BodySmall, label, t.text_muted)).truncate())
+        })
+        .inner
+    });
+}
+
+fn toolbar_divider(ui: &mut Ui, t: &Tokens) {
+    ui.add_space(space::XS);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), egui::Sense::hover());
+    ui.painter().vline(rect.center().x, rect.y_range(), hairline_soft(t));
+    ui.add_space(space::XS);
+}
+
+fn ghost_sm_width(ui: &Ui, t: &Tokens, label: &str) -> f32 {
+    let font = FontId::new(type_size::SECONDARY, crate::theme::medium());
+    20.0 + crate::ui::widgets::layout(ui, label, &font, t.text).size().x
+}
+
+fn attachment_summary(attachments: &[Attachment]) -> String {
+    let total = attachments.iter().map(|attachment| attachment.size).sum::<u64>();
+    let count = attachments.len();
+    let label = if count == 1 { "1 allegato".to_owned() } else { format!("{count} allegati") };
+    format!("{label} · {}", format_size_it(total))
+}
+
+fn attachment_chip_metrics(ui: &Ui, t: &Tokens, attachment: &Attachment, inline: bool) -> (f32, f32) {
+    let name_width = crate::ui::widgets::layout(ui, &attachment.filename, &Role::Secondary.font(), t.text).size().x;
+    let size_text = format_size_it(attachment.size);
+    let size_width = crate::ui::widgets::layout(ui, &size_text, &Role::Caption.font(), t.text_faint).size().x;
+    let inline_extra = if inline {
+        let text_width = crate::ui::widgets::layout(ui, "inline", &Role::Caption.font(), t.gold_ink).size().x;
+        space::XS + text_width
+    } else {
+        0.0
+    };
+    let fixed = f32::from(inset::SM) * 2.0 + 12.0 + space::XS + space::XS + size_width + inline_extra + space::XS + 20.0;
+    let max_width = ui_size::COMPOSER_CHIP_MAX;
+    let chip_width = (fixed + name_width).min(max_width).max(80.0);
+    let name_capacity = (chip_width - fixed).max(0.0);
+    (chip_width, name_capacity)
+}
+
+fn compact_icon_button(ui: &mut Ui, t: &Tokens, icon: &str, label: &str, side: f32, enabled: bool) -> (egui::Response, bool) {
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), sense);
+    let hovered = enabled && response.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(radius::SM), t.hover);
+    }
+    if enabled && response.has_focus() {
+        tokens::paint_focus_ring(ui, rect, radius::SM, t);
+    }
+    let keyboard = enabled && response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let clicked = enabled && (response.clicked() || keyboard);
+    if clicked {
+        response.request_focus();
+    }
+    let color = if !enabled {
+        t.text_faint.gamma_multiply(0.45)
+    } else if hovered {
+        t.text
+    } else {
+        t.text_muted
+    };
+    let icon_size = if side <= 20.0 { 12.0 } else { 14.0 };
+    let galley = crate::ui::widgets::layout(ui, icon, &icons::font(icon_size), color);
+    let pos = pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(pos, galley, egui::Color32::PLACEHOLDER);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let response = response.on_hover_text(label);
+    (response, clicked)
 }
 
 fn wrap(selected: &str, marker: &str, placeholder: &str) -> (String, (usize, usize)) {
@@ -1026,8 +1334,78 @@ fn byte_at_char(text: &str, char_index: usize) -> usize {
     text.char_indices().nth(char_index).map_or(text.len(), |(index, _)| index)
 }
 
-fn plural_attachments(count: usize) -> String {
-    if count == 1 { "1 allegato".to_owned() } else { format!("{count} allegati") }
+#[derive(Clone, Copy)]
+enum SchedulePreset {
+    InOneHour,
+    TomorrowNine,
+    MondayNine,
+}
+
+fn schedule_preset(preset: SchedulePreset, now: DateTime<Utc>) -> DateTime<Utc> {
+    let local_now = now.with_timezone(&Local);
+    match preset {
+        SchedulePreset::InOneHour => now + Duration::hours(1),
+        SchedulePreset::TomorrowNine => {
+            let date = local_now.date_naive().checked_add_days(chrono::Days::new(1)).unwrap_or_else(|| local_now.date_naive());
+            local_morning(date, 9, now)
+        }
+        SchedulePreset::MondayNine => {
+            let today = local_now.weekday().num_days_from_monday();
+            let days = if today == 0 { 7 } else { u64::from(7 - today) };
+            let date = local_now.date_naive().checked_add_days(chrono::Days::new(days)).unwrap_or_else(|| local_now.date_naive());
+            local_morning(date, 9, now)
+        }
+    }
+}
+
+fn local_morning(date: chrono::NaiveDate, hour: u32, fallback: DateTime<Utc>) -> DateTime<Utc> {
+    let Some(naive) = date.and_hms_opt(hour, 0, 0) else {
+        return fallback;
+    };
+    match Local.from_local_datetime(&naive) {
+        chrono::LocalResult::Single(dt) => dt.with_timezone(&Utc),
+        chrono::LocalResult::Ambiguous(dt, _) => dt.with_timezone(&Utc),
+        chrono::LocalResult::None => fallback,
+    }
+}
+
+/// A compact, non-blocking deliverability strip. It never prevents sending; it points out the
+/// things spam filters commonly penalise so the author can decide.
+fn warning_strip(ui: &mut Ui, t: &Tokens, rect: Rect, warnings: &[postino_mime::DeliverabilityWarning]) {
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        Frame::new()
+            .fill(t.panel_alt)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(radius::CONTROL)
+            .inner_margin(Margin::symmetric(inset::LG, inset::XS))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let has_warn = warnings.iter().any(|warning| warning.severity == postino_mime::WarningSeverity::Warn);
+                    let accent = if has_warn { t.gold_ink } else { t.text_muted };
+                    ui.label(icons::icon(icons::WARNING, ui_size::ICON_SM, accent));
+                    let shown = warnings.len().min(2);
+                    let other_count = warnings.len().saturating_sub(shown);
+                    let reserved = if other_count > 0 { 86.0 } else { 0.0 };
+                    let each = ((rect.width() - reserved - 60.0) / shown.max(1) as f32).max(80.0);
+                    for (index, warning) in warnings.iter().take(shown).enumerate() {
+                        if index > 0 {
+                            ui.label(typography::text(Role::Caption, "·", t.text_faint));
+                        }
+                        let color = match warning.severity {
+                            postino_mime::WarningSeverity::Warn => t.gold_ink,
+                            postino_mime::WarningSeverity::Info => t.text_muted,
+                        };
+                        let label =
+                            ui.add_sized([each, 18.0], egui::Label::new(typography::text(Role::Caption, warning.message.as_str(), color)).truncate());
+                        label.on_hover_text(warning.message.as_str());
+                    }
+                    if other_count > 0 {
+                        let rest = warnings.iter().skip(shown).map(|warning| warning.message.as_str()).collect::<Vec<_>>().join("\n");
+                        ui.label(typography::text(Role::Caption, format!("+{other_count} altri avvisi"), t.text_muted)).on_hover_text(rest);
+                    }
+                });
+            });
+    });
 }
 
 fn format_size_it(bytes: u64) -> String {

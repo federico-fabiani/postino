@@ -188,19 +188,23 @@ fn composer_sheet_fits_the_minimum_window_and_scrolls_its_body() {
     let content = ctx.content_rect();
     let body_area = Rect::from_min_max(content.min, pos2(content.max.x, content.max.y - ui_size::STATUS));
     let card = probe::composer_card_rect(&ctx).expect("the composer surface");
-    assert!(card.width() > 900.0, "below 1000×700 the composer is a sheet: {card:?}");
+    let expected_width = body_area.width() - 2.0 * space::LG;
+    assert!((card.width() - expected_width).abs() < 1.0, "the composer opens full-screen by default: {card:?}");
     assert!(
         card.min.x >= body_area.min.x && card.max.x <= body_area.max.x,
-        "the sheet stays inside the content rect horizontally: {card:?} vs {body_area:?}"
+        "the card stays inside the content rect horizontally: {card:?} vs {body_area:?}"
     );
-    assert!(card.min.y >= body_area.min.y && card.max.y <= body_area.max.y, "the sheet never goes under the status bar: {card:?} vs {body_area:?}");
+    assert!(
+        card.min.y >= ui_size::TITLE_BAR + space::LG && card.max.y <= body_area.max.y - space::LG + 1.0,
+        "the card stays between the title bar and the status bar: {card:?} vs {body_area:?}"
+    );
 
     let send = probe::composer_send_rect(&ctx).expect("the Send button");
-    let cancel = probe::composer_cancel_rect(&ctx).expect("the Scarta button");
-    for (name, rect) in [("Send", send), ("Cancel", cancel)] {
+    let cancel = probe::composer_cancel_rect(&ctx).expect("the discard button");
+    for (name, rect) in [("Send", send), ("Discard", cancel)] {
         assert!(
             rect.min.x >= card.min.x && rect.max.x <= card.max.x && rect.min.y >= card.min.y && rect.max.y <= card.max.y,
-            "{name} must be inside the sheet: {rect:?} vs {card:?}"
+            "{name} must be inside the card: {rect:?} vs {card:?}"
         );
     }
 
@@ -255,7 +259,7 @@ fn composer_focus_enters_the_first_empty_field_and_returns_on_close() {
     let button = probe::compose_button_rect(&ctx).expect("the toolbar Scrivi button");
     click_at(&ctx, &mut app, button.center(), wide);
     assert!(app.composer.open, "the toolbar button opens the composer");
-    let previous = app.composer_return_focus.expect("the widget that opened the composer");
+    let previous = app.composer.return_focus.expect("the widget that opened the composer");
     assert!(ctx.text_edit_focused(), "focus enters the first empty field (A)");
 
     frame_at(&ctx, &mut app, wide, vec![key(Key::Escape, Modifiers::NONE)]);
@@ -404,15 +408,21 @@ fn the_composer_keeps_its_640_card_and_the_footer_stays_separate_at_1280() {
         let card = probe::composer_card_rect(&ctx).expect("the composer card");
         let surface = probe::composer_surface_rect(&ctx).expect("the composer surface");
         let send = probe::composer_send_rect(&ctx).expect("the Send button");
-        let cancel = probe::composer_cancel_rect(&ctx).expect("Scarta");
+        let cancel = probe::composer_cancel_rect(&ctx).expect("Discard");
         let state = probe::composer_footer_state_rect(&ctx).expect("the saved state");
-        assert!((card.width() - ui_size::COMPOSER_CARD_WIDTH).abs() < 1.0, "dark={dark}: card {card:?}");
+        assert!((card.width() - (size.x - 2.0 * space::LG)).abs() < 1.0, "dark={dark}: full-screen composer width {card:?}");
         assert!(surface.width() <= card.width() + 4.5, "dark={dark}: the modal grew past its card: {surface:?} {card:?}");
         assert!(surface.contains_rect(card), "dark={dark}: the card escaped the modal area: {surface:?} {card:?}");
         assert!((card.center().x - ctx.content_rect().center().x).abs() < 1.0, "dark={dark}: {card:?}");
         assert!(card.contains_rect(send), "dark={dark}: Send {send:?} is outside {card:?}");
-        assert!(card.contains_rect(cancel), "dark={dark}: Scarta {cancel:?} is outside {card:?}");
-        assert!(state.right() <= cancel.left(), "dark={dark}: saved state {state:?} runs under Scarta {cancel:?}");
+        assert!(card.contains_rect(cancel), "dark={dark}: Discard {cancel:?} is outside {card:?}");
+        assert!(card.contains_rect(state), "dark={dark}: saved state {state:?} is outside {card:?}");
+        assert!(state.max.y <= send.min.y, "dark={dark}: saved state {state:?} must live in the header above the footer {send:?}");
+
+        app.composer.expanded = false;
+        settle_at(&ctx, &mut app, size);
+        let reduced = probe::composer_card_rect(&ctx).expect("the reduced composer card");
+        assert!((reduced.width() - ui_size::COMPOSER_CARD_WIDTH).abs() < 1.0, "dark={dark}: reduced card {reduced:?}");
     }
 }
 
