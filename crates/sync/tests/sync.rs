@@ -233,10 +233,10 @@ fn initial_sync_caches_folders_messages_bodies_attachments_and_flags() {
     assert_eq!(first.summary.thread_id, "synthetic-1@example.test");
     assert_eq!(first.message_id.as_deref(), Some("synthetic-1@example.test"));
     assert!(!first.summary.snippet.is_empty());
-    let html = first.body_html.as_deref().expect("sanitized html");
+    let html = first.body_html.as_deref().expect("stored html");
     assert!(html.contains("Hello"), "{html}");
-    assert!(!html.contains("<script"), "{html}");
-    assert!(!html.contains("tracker.example.test"), "{html}");
+    assert!(html.contains("<script"), "the stored body must keep the sender's markup: {html}");
+    assert!(html.contains("tracker.example.test"), "the remote reference must stay in the stored body: {html}");
     assert!(first.body_text.contains("number 1"), "{}", first.body_text);
     assert!(first.size.is_some_and(|size| size > 0));
 
@@ -419,7 +419,7 @@ fn a_deletion_pass_removes_the_uid_that_disappeared() {
 }
 
 #[test]
-fn server_flags_are_applied_on_insert_and_local_edits_stay_with_a_drift_warning() {
+fn server_flags_are_applied_on_insert_and_reconciliation_updates_local_edits() {
     let harness = Harness::new();
     let store = seeded(&harness);
     let folders = vec![inbox(vec![
@@ -438,7 +438,8 @@ fn server_flags_are_applied_on_insert_and_local_edits_stay_with_a_drift_warning(
     assert!(second.summary.starred);
     assert!(third.summary.unread);
 
-    // The user reads the first message and unstars the second. M1 flags are local-only.
+    // Local edits without a queued write-back are not authoritative: the next scan reconciles them
+    // to the server flags and reports them in updated_flags without a drift warning.
     store.set_flags(std::slice::from_ref(&first.summary.id), FlagUpdate { unread: Some(true), starred: None }).expect("flag");
     store.set_flags(std::slice::from_ref(&second.summary.id), FlagUpdate { unread: None, starred: Some(false) }).expect("flag");
 
@@ -449,7 +450,7 @@ fn server_flags_are_applied_on_insert_and_local_edits_stay_with_a_drift_warning(
     ])];
     let server = RunningServer::start_handler(move |conn| async move {
         let conn = serve_mailbox(conn, folders).await;
-        assert!(conn.received().iter().all(|line| !line.contains("STORE")), "sync pushed flags to the server");
+        assert!(conn.received().iter().all(|line| !line.contains("STORE")), "sync wrote flags with no queued intent");
     });
     let outcome = sync(&store, &server).expect("second sync");
     server.finish();
@@ -457,12 +458,12 @@ fn server_flags_are_applied_on_insert_and_local_edits_stay_with_a_drift_warning(
     assert_eq!(outcome.fetched, 0);
     assert_eq!(outcome.updated_flags, 2);
     let drift: Vec<_> = outcome.warnings.iter().filter(|warning| warning.contains("differ from the server's read/starred flags")).collect();
-    assert_eq!(drift.len(), 1, "one drift warning per run, got {:?}", outcome.warnings);
+    assert!(drift.is_empty(), "a reconciled flag change emitted a drift warning, got {:?}", outcome.warnings);
     let first_after = message_by_header(&store, "synthetic-1@example.test");
     let second_after = message_by_header(&store, "synthetic-2@example.test");
     let third_after = message_by_header(&store, "synthetic-3@example.test");
-    assert!(first_after.summary.unread, "a local read edit was overwritten");
-    assert!(!second_after.summary.starred, "a local star edit was overwritten");
+    assert!(!first_after.summary.unread, "the local read edit was not reconciled to the server");
+    assert!(second_after.summary.starred, "the local star edit was not reconciled to the server");
     assert!(third_after.summary.unread);
 }
 
@@ -639,8 +640,8 @@ fn a_remote_image_count_is_stored_and_survives_an_offline_reopen() {
 
     let stored = message_by_header(&store, "synthetic-1@example.test");
     assert_eq!(stored.remote_images, 1, "sync dropped the parser's blocked-image count");
-    let html = stored.body_html.as_deref().expect("sanitized HTML");
-    assert!(!html.contains("tracker.example.test"), "the stored HTML leaked the tracker URL: {html}");
+    let html = stored.body_html.as_deref().expect("stored HTML");
+    assert!(html.contains("tracker.example.test"), "the stored HTML must keep the remote reference: {html}");
     let id = stored.summary.id.clone();
     drop(store);
 
@@ -648,8 +649,8 @@ fn a_remote_image_count_is_stored_and_survives_an_offline_reopen() {
     let mut engine = Engine::open(harness.reopen()).expect("open the engine offline");
     let read = engine.call("message_get", serde_json::json!({ "id": id })).expect("message_get");
     assert_eq!(read.pointer("/message/remote_images").and_then(serde_json::Value::as_u64), Some(1), "{read}");
-    let body = read.pointer("/message/body_html").and_then(serde_json::Value::as_str).expect("sanitized HTML");
-    assert!(!body.contains("tracker.example.test"), "message_get exposed the tracker: {body}");
+    let body = read.pointer("/message/body_html").and_then(serde_json::Value::as_str).expect("stored HTML");
+    assert!(body.contains("tracker.example.test"), "message_get must return the stored body verbatim: {body}");
     drop(engine);
 
     // A UIDVALIDITY reset re-fetches the same message with a plain body: the stored count is replaced,

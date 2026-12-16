@@ -411,6 +411,48 @@ impl Session {
         Ok(())
     }
 
+    /// `UID COPY`: copy the messages in `uids` into `mailbox`.
+    ///
+    /// The mailbox name is quoted like [`Session::select`]; control characters are refused before
+    /// anything reaches the wire, and the tagged `NO`/`BAD` becomes the matching [`NetError`].
+    pub async fn uid_copy(&mut self, uids: UidSet, mailbox: &str) -> Result<(), NetError> {
+        let set = uids.to_wire()?;
+        let name = mailbox_astring(mailbox)?;
+        let arguments = format!("{set} {name}");
+        let _ = self.execute("copy", "UID COPY", Some(&arguments)).await?;
+        Ok(())
+    }
+
+    /// `UID MOVE` (RFC 6851): move the messages in `uids` into `mailbox`.
+    ///
+    /// Requires the server to advertise `MOVE`, so an unsupported server is refused locally without
+    /// a command. Untagged `EXPUNGE` and `OK [COPYUID ...]` responses are drained within the normal
+    /// untagged and byte bounds until the tagged `OK`.
+    pub async fn uid_move(&mut self, uids: UidSet, mailbox: &str) -> Result<(), NetError> {
+        if !self.capabilities.move_ext() {
+            return Err(NetError::Unsupported { feature: "MOVE" });
+        }
+        let set = uids.to_wire()?;
+        let name = mailbox_astring(mailbox)?;
+        let arguments = format!("{set} {name}");
+        let _ = self.execute("move", "UID MOVE", Some(&arguments)).await?;
+        Ok(())
+    }
+
+    /// `EXPUNGE`: permanently remove the messages flagged `\Deleted` from the selected mailbox.
+    ///
+    /// Returns the number of untagged `<n> EXPUNGE` responses seen before the tagged `OK`.
+    pub async fn expunge(&mut self) -> Result<u32, NetError> {
+        let outcome = self.execute("expunge", "EXPUNGE", None).await?;
+        let mut count = 0u32;
+        for item in outcome.untagged {
+            if matches!(item, Untagged::Expunge(_)) {
+                count = count.checked_add(1).ok_or_else(|| protocol("too many EXPUNGE responses"))?;
+            }
+        }
+        Ok(count)
+    }
+
     /// `NOOP`: a cheap round trip that also lets the server flush pending untagged responses.
     pub async fn noop(&mut self) -> Result<(), NetError> {
         let _ = self.execute("noop", "NOOP", None).await?;
@@ -970,6 +1012,14 @@ fn apply_status_code(status: &mut MailboxStatus, uid_validity: &mut Option<u32>,
         Some(StatusCode::PermanentFlags(flags)) => status.permanent_flags = flags.clone(),
         _ => {}
     }
+}
+
+/// Quote a mailbox name for a write-back command, refusing control characters before the wire.
+fn mailbox_astring(mailbox: &str) -> Result<String, NetError> {
+    if mailbox.chars().any(char::is_control) {
+        return Err(protocol("mailbox contains a control character"));
+    }
+    astring(mailbox, "mailbox")
 }
 
 /// Refuse a flag list that would be invalid or unsafe to write.

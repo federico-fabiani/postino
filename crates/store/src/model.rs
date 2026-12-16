@@ -872,6 +872,52 @@ pub struct DraftUpdate {
     pub in_reply_to: Option<String>,
 }
 
+/// What one pending IMAP write-back intent asks the sync worker to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImapIntentKind {
+    /// Apply read/unread and/or starred flags with `UID STORE`.
+    Flags,
+    /// Move the message with `UID MOVE` or `UID COPY` + `EXPUNGE`.
+    Move,
+}
+
+impl ImapIntentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flags => "flags",
+            Self::Move => "move",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "flags" => Some(Self::Flags),
+            "move" => Some(Self::Move),
+            _ => None,
+        }
+    }
+}
+
+/// One coalesced IMAP write-back intent queued while the server was unreachable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImapIntent {
+    pub id: String,
+    pub account_id: String,
+    pub message_id: String,
+    pub kind: ImapIntentKind,
+    pub source_folder_id: String,
+    pub source_uid: u32,
+    pub target_folder_id: Option<String>,
+    pub unread: Option<bool>,
+    pub starred: Option<bool>,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    /// Unix milliseconds.
+    pub created_at: i64,
+    /// Unix milliseconds.
+    pub updated_at: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

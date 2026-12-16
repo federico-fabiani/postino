@@ -65,6 +65,12 @@ impl Capabilities {
         self.has("IDLE")
     }
 
+    /// `MOVE` (RFC 6851): the server accepts `UID MOVE` and reports the resulting expunges.
+    #[must_use]
+    pub fn move_ext(&self) -> bool {
+        self.has("MOVE")
+    }
+
     /// `ID` (RFC 2971): the session may name itself after authenticating.
     #[must_use]
     pub fn id(&self) -> bool {
@@ -131,6 +137,12 @@ mod tests {
         let caps = caps(&["IMAP4rev1", "imap4rev1", "IMAP4REV1"]);
         assert_eq!(caps.len(), 1);
         assert_eq!(caps.iter().collect::<Vec<_>>(), vec!["IMAP4REV1"]);
+    }
+
+    #[test]
+    fn move_ext_requires_the_move_token() {
+        assert!(caps(&["imap4rev1", "move"]).move_ext());
+        assert!(!caps(&["imap4rev1"]).move_ext());
     }
 
     #[test]

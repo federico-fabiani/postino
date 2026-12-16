@@ -5,10 +5,11 @@
 //!
 //! ```text
 //! LIST ──▶ folders + special-use      ──▶ folder rows
+//! queued intents ──▶ UID STORE / UID MOVE (or COPY+EXPUNGE) ──▶ server
 //! SELECT ──▶ UIDVALIDITY / UIDNEXT    ──▶ reset on change, else resume the cursor
 //! UID FETCH last+1.. ──▶ envelopes    ──▶ flags, dates, sizes
 //! UID FETCH <uid> (BODY.PEEK[])       ──▶ postino-mime ──▶ message + attachments
-//! UID FETCH all ──▶ full UID list     ──▶ delete what is gone, observe flag drift
+//! UID FETCH all ──▶ full UID list     ──▶ delete what is gone, reconcile flag changes
 //! ```
 //!
 //! # Guarantees
@@ -20,26 +21,26 @@
 //!   together, and the per-folder cursor advances only after that commit. A crash or a dropped
 //!   connection resumes from the last committed UID without a gap; re-fetching one message is
 //!   harmless because upserts are idempotent.
-//! - `BODY.PEEK[]` only. A read never sets `\Seen` and [`sync_account`] never sends `STORE`,
-//!   `EXPUNGE`, `COPY`, `MOVE` or `APPEND`: the server is read, never changed. The P7 submission
-//!   helper [`append_sent`] is a separate call the engine makes after SMTP accepted a message, and it
-//!   never submits.
+//! - `BODY.PEEK[]` only for reads. Writes are limited to the user's explicitly queued flag and
+//!   move intents: `UID STORE` for read/starred, `UID MOVE` when advertised, or `UID COPY` plus
+//!   `UID STORE \Deleted` and `EXPUNGE`; [`append_sent`] is the separate P7 submission path.
 //! - Bodies are parsed by `postino-mime` with the sync limits; HTML is sanitized there, remote
 //!   content is removed and a hostile part becomes a warning, not a failed run.
 //! - Attachment bytes are written through the encrypted blob seam only when the part is complete and
 //!   within `max_attachment_bytes`; otherwise the metadata is kept and a warning says why.
-//! - Flags: server flags are applied on first insert only. Later syncs keep local `unread`/`starred`
-//!   (M2 will push them) and report drift once per run. This is a deliberate M1 limitation.
+//! - Flags are bidirectional: queued local changes are pushed before any scan, and a server flag
+//!   change with no pending local intent is applied to the local row. A pending intent that could
+//!   not reach the server keeps the local flags and reports the conflict in the warnings.
 //! - Cancellation is cooperative: [`sync_account`] takes an [`AtomicBool`] and checks it before each
 //!   message, between batches and between folders. A cancelled run returns
 //!   [`SyncError::Cancelled`] and keeps every message written so far.
 //!
 //! # What is not synced
 //!
-//! Server-side filters/rules, flag changes pushed to the server, expunge/delete on the server,
-//! `CONDSTORE`/`QRESYNC` incrementality, `APPEND` of drafts and sent mail, full JWZ threading, and
-//! folder deletion/renames (a vanished folder's local rows stay until P6 decides). The indexing pass
-//! (`FTS5`) and the scheduled loop belong to later packages.
+//! Server-side filters/rules, expunge/delete on the server, `CONDSTORE`/`QRESYNC` incrementality,
+//! `APPEND` of drafts and sent mail, full JWZ threading, and folder deletion/renames (a vanished
+//! folder's local rows stay until P6 decides). The indexing pass (`FTS5`) and the scheduled loop
+//! belong to later packages.
 //!
 //! # Message identity
 //!
@@ -59,6 +60,7 @@ mod labels;
 mod status;
 mod submit;
 mod warnings;
+mod writeback;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,8 +153,8 @@ pub struct SyncOutcome {
     pub folders: u32,
     /// Messages ingested: new and refreshed.
     pub fetched: u32,
-    /// Messages re-seen whose server flags differ from the local read/star state. Local flags are
-    /// kept, so this counts drift observations, not writes.
+    /// Messages re-seen whose server flags differed from the local read/star state and whose local
+    /// flags were reconciled to the server (no pending local intent blocked the update).
     pub updated_flags: u32,
     /// Cached messages removed because their UID is gone from the server. A UIDVALIDITY reset is
     /// reported in the warnings, not here.
@@ -232,8 +234,11 @@ struct RunProgress {
     /// Every local id touched this run, in any folder. A missing UID whose id was seen elsewhere is
     /// a move, never a deletion.
     seen: HashSet<String>,
-    /// Local ids whose server flags disagree with the local read/star state, deduplicated per run.
+    /// Local ids whose server flags disagreed and were reconciled to the server, deduplicated per
+    /// run.
     drifted: HashSet<String>,
+    /// Local ids whose server flags disagreed but a pending local flag intent kept the local flags.
+    blocked_drift: HashSet<String>,
 }
 
 /// What one login-and-list probe learned about a server.
@@ -377,8 +382,10 @@ async fn run_session(
     log::info!("sync: account {}: {} folders to reconcile", account.id, outcome.folders);
 
     let gmail_labels = session.capabilities().x_gm_ext();
+    let folder_wire_names: HashMap<String, String> = targets.iter().map(|target| (target.row.id.clone(), target.wire_name.clone())).collect();
+    writeback::push_pending_intents(&mut session, store, &account.id, &folder_wire_names, cancel, &mut warnings).await?;
     let context = Context { store, account, limits, cancel, gmail_labels, allow_cross_folder_move: true };
-    let mut progress = RunProgress { remaining: limits.max_messages, seen: HashSet::new(), drifted: HashSet::new() };
+    let mut progress = RunProgress { remaining: limits.max_messages, seen: HashSet::new(), drifted: HashSet::new(), blocked_drift: HashSet::new() };
     let mut exhausted = false;
     let mut done = 0u32;
     let mut all_scanned = true;
@@ -439,10 +446,10 @@ async fn run_session(
     }
 
     outcome.updated_flags = u32::try_from(progress.drifted.len()).unwrap_or(u32::MAX);
-    if outcome.updated_flags > 0 {
+    if !progress.blocked_drift.is_empty() {
         warnings.push(format!(
-            "{} messages differ from the server's read/starred flags; local flags were kept (M1 flags are local-only)",
-            outcome.updated_flags
+            "{} messages differ from the server's read/starred flags because their pending local write-back has not reached the server; their local flags were kept",
+            progress.blocked_drift.len()
         ));
     }
 
@@ -523,7 +530,8 @@ async fn sync_folder(
     // One query for the folder's cached identities and local flags: duplicate-Message-ID
     // disambiguation, drift comparison and deletion candidates all read this snapshot.
     let snapshot = store.folder_message_flags(&row.id)?;
-    let mut index = ingest::FolderIndex::new(&snapshot);
+    let indexed: Vec<_> = snapshot.iter().filter(|cached| cached.uid.is_some()).cloned().collect();
+    let mut index = ingest::FolderIndex::new(&indexed);
 
     // UIDNEXT is a hint, never truth: a stale or low value hides mail above it, and EXISTS/RECENT
     // are counts, not liveness. One `<hint>:*` probe returns the last live UID. UIDs below the hint
@@ -580,11 +588,35 @@ async fn sync_folder(
             } else {
                 match session.fetch_body_opt(uid).await.map_err(SyncError::from)? {
                     Some(raw) => {
+                        // A locally moved row has no server UID until this fetch assigns one. Drop
+                        // that stale uid-less row so the fresh fetch inserts the new UID once.
+                        if let Some(raw_message_id) = envelope.message_id.as_deref()
+                            && let Some(normalised) = ids::normalise_message_id(raw_message_id)
+                        {
+                            for variant in ids::message_id_variants(&context.account.id, &normalised, uid, uid_validity) {
+                                if let Some(existing) = store.get_message(&variant)?
+                                    && existing.uid.is_none()
+                                    && existing.summary.folder_id == row.id
+                                {
+                                    let _ = store.delete_message(&variant)?;
+                                }
+                            }
+                        }
                         if let Some(ingested) = ingest::ingest(context, &row, &mut index, uid_validity, &envelope, &raw, warnings)? {
                             stats.fetched = stats.fetched.saturating_add(1);
                             stats.attachments_stored = stats.attachments_stored.saturating_add(ingested.attachments_stored);
                             if ingested.drift {
-                                progress.drifted.insert(ingested.message_id.clone());
+                                let unread = !envelope.flags.contains(&Flag::Seen);
+                                let starred = envelope.flags.contains(&Flag::Flagged);
+                                if store.has_pending_flag_intent(&ingested.message_id)? {
+                                    progress.blocked_drift.insert(ingested.message_id.clone());
+                                } else {
+                                    store.set_flags(
+                                        std::slice::from_ref(&ingested.message_id),
+                                        store::FlagUpdate { unread: Some(unread), starred: Some(starred) },
+                                    )?;
+                                    progress.drifted.insert(ingested.message_id.clone());
+                                }
                             }
                             progress.seen.insert(ingested.message_id.clone());
                             state.messages = state.messages.saturating_add(1);
@@ -642,7 +674,17 @@ async fn sync_folder(
                 let unread = !entry.flags.contains(&Flag::Seen);
                 let starred = entry.flags.contains(&Flag::Flagged);
                 if cached.unread != unread || cached.starred != starred {
-                    progress.drifted.insert(cached.message_id.clone());
+                    if store.has_pending_flag_intent(&cached.message_id)? {
+                        // The local edit has not reached the server yet: keep the local flags and
+                        // let the queued intent win on a later run.
+                        progress.blocked_drift.insert(cached.message_id.clone());
+                    } else {
+                        store.set_flags(
+                            std::slice::from_ref(&cached.message_id),
+                            store::FlagUpdate { unread: Some(unread), starred: Some(starred) },
+                        )?;
+                        progress.drifted.insert(cached.message_id.clone());
+                    }
                 }
                 // The liveness scan already carries X-GM-LABELS on Gmail, so a label dropped from
                 // an existing message is reconciled without re-fetching its body.

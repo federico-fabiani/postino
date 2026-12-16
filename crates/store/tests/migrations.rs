@@ -94,14 +94,14 @@ fn upgrades_a_v1_database_additively() {
 
     {
         let store = Store::open(&path, &key).expect("upgrade v1 to v6");
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(store.schema_version().expect("version"), 11);
         assert_eq!(store.get_meta("schema").expect("meta").as_deref(), Some("v1"), "the upgrade lost meta data");
         store.upsert_account(&account("acc_1")).expect("the v2 tables exist");
         store.set_meta("schema", "v4").expect("write");
     }
 
     let store = Store::open(&path, &key).expect("reopen");
-    assert_eq!(store.schema_version().expect("version"), 10);
+    assert_eq!(store.schema_version().expect("version"), 11);
     assert!(store.get_account("acc_1").expect("account").is_some());
     assert_eq!(store.get_meta("schema").expect("meta").as_deref(), Some("v4"));
 }
@@ -142,7 +142,7 @@ fn upgrades_a_v2_database_and_seeds_the_draft_sequence() {
 
     {
         let store = Store::open(&path, &key).expect("upgrade v2 to v6");
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(store.schema_version().expect("version"), 11);
         let saved = store.save_draft(&draft("terza")).expect("the seeded sequence must continue");
         assert_eq!(saved.revision, 3, "the v2 draft revision did not seed draft_seq");
     }
@@ -210,7 +210,7 @@ fn upgrades_a_v3_database_and_keeps_its_mail() {
 
     {
         let store = Store::open(&path, &key).expect("upgrade v3 to v6");
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(store.schema_version().expect("version"), 11);
         let rows = store.list_all_messages().expect("messages");
         assert_eq!(rows.len(), 1, "the upgrade lost mail");
         assert_eq!(rows[0].remote_images, 0, "a v3 row did not default the remote-image count to 0");
@@ -287,7 +287,7 @@ fn upgrades_a_v5_database_and_defaults_every_remote_count_to_zero() {
     }
 
     let store = Store::open(&path, &key).expect("upgrade v5 to v6");
-    assert_eq!(store.schema_version().expect("version"), 10);
+    assert_eq!(store.schema_version().expect("version"), 11);
     let rows = store.list_all_messages().expect("messages");
     assert_eq!(rows.len(), 2, "the upgrade lost mail");
     assert!(rows.iter().all(|row| row.remote_images == 0), "a v5 row did not default the count to 0: {rows:?}");
@@ -296,7 +296,7 @@ fn upgrades_a_v5_database_and_defaults_every_remote_count_to_zero() {
 
     // Reopening a migrated store keeps the zero counts and does not add the column again.
     let reopened = Store::open(&path, &key).expect("reopen v6");
-    assert_eq!(reopened.schema_version().expect("version"), 10);
+    assert_eq!(reopened.schema_version().expect("version"), 11);
     assert!(reopened.list_all_messages().expect("messages").iter().all(|row| row.remote_images == 0));
 }
 
@@ -458,7 +458,7 @@ fn upgrades_a_v6_database_to_v7_with_the_search_columns_and_index() {
     }
 
     let store = Store::open(&path, &key).expect("upgrade v6 to v7");
-    assert_eq!(store.schema_version().expect("version"), 10);
+    assert_eq!(store.schema_version().expect("version"), 11);
     let pending = store.search_status().expect("pending status");
     assert!(!pending.ready, "the migrated v7 index must start pending");
     assert_eq!(pending.total, 2);
@@ -558,7 +558,7 @@ fn upgrades_a_v7_database_to_v8_with_the_pgp_key_table() {
     }
 
     let store = Store::open(&path, &key).expect("upgrade v7 to v9");
-    assert_eq!(store.schema_version().expect("version"), 10);
+    assert_eq!(store.schema_version().expect("version"), 11);
     assert!(store.list_pgp_keys("acc_1").expect("empty key list").is_empty());
     drop(store);
 
@@ -656,7 +656,7 @@ fn upgrades_a_v8_database_to_v9_with_the_raw_blob_column() {
     }
 
     let store = Store::open(&path, &key).expect("upgrade v8 to v9");
-    assert_eq!(store.schema_version().expect("version"), 10);
+    assert_eq!(store.schema_version().expect("version"), 11);
     assert_eq!(store.message_raw_blob_hash("msg_1").expect("raw hash"), None, "a pre-v9 row must report `Not stored`");
     assert_eq!(store.get_message("msg_1").expect("message").expect("row").body_text, "Il verbale della riunione", "the upgrade lost the mail");
     drop(store);
@@ -711,7 +711,7 @@ fn reopening_does_not_run_a_migration_twice() {
 
     for round in 0..3 {
         let store = Store::open(&path, &key).unwrap_or_else(|error| panic!("open round {round}: {error}"));
-        assert_eq!(store.schema_version().expect("version"), 10);
+        assert_eq!(store.schema_version().expect("version"), 11);
         store.set_meta("rounds", &round.to_string()).expect("write");
         // Dropping the store closes the connection and checkpoints the WAL.
     }
@@ -736,7 +736,7 @@ fn a_newer_schema_is_refused_with_its_version() {
     }
 
     let error = Store::open(&path, &key).err().expect("a newer schema must not be opened");
-    assert!(matches!(error, StoreError::SchemaTooNew { found: 99, supported: 10 }), "{error}");
+    assert!(matches!(error, StoreError::SchemaTooNew { found: 99, supported: 11 }), "{error}");
 }
 
 #[test]

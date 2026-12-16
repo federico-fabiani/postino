@@ -50,6 +50,7 @@
 mod blob;
 mod correspondents;
 mod gc;
+mod intents;
 mod links;
 mod lock;
 mod model;
@@ -66,10 +67,11 @@ pub use gc::BlobGcReport;
 pub use lock::{WriterLock, WriterOwner, lock_path, owner_path, read_writer, writer_lock_is_free};
 pub use model::{
     Account, AccountServer, AccountTls, Address, Attachment, Draft, DraftMeta, DraftUpdate, FlagUpdate, Folder, FolderKind, FolderMessageFlags,
-    Label, LabelCount, MAX_REMOTE_IMAGES, MAX_RULE_CANDIDATES, Message, MessageCounts, MessageFilter, MessageFlags, MessageOrigin, MessagePage,
-    MessageSummary, OutboxEntry, OutboxState, PgpKeyInsert, PgpKeySummary, PgpPublicKeyRecord, Rule, RuleActionRecord, RuleCandidateFilter,
-    RuleCandidatePage, RuleGuard, RuleMessageState, RuleRun, SEARCH_TOTAL_CAP, SavedSearch, SearchExpr, SearchFilter, SearchHit, SearchIndexStatus,
-    SearchPage, SearchReindexOutcome, SearchSort, SmtpServer, SyncState, ThreadDetail, ThreadFilter, ThreadPage, ThreadSummary, UidEntry,
+    ImapIntent, ImapIntentKind, Label, LabelCount, MAX_REMOTE_IMAGES, MAX_RULE_CANDIDATES, Message, MessageCounts, MessageFilter, MessageFlags,
+    MessageOrigin, MessagePage, MessageSummary, OutboxEntry, OutboxState, PgpKeyInsert, PgpKeySummary, PgpPublicKeyRecord, Rule, RuleActionRecord,
+    RuleCandidateFilter, RuleCandidatePage, RuleGuard, RuleMessageState, RuleRun, SEARCH_TOTAL_CAP, SavedSearch, SearchExpr, SearchFilter, SearchHit,
+    SearchIndexStatus, SearchPage, SearchReindexOutcome, SearchSort, SmtpServer, SyncState, ThreadDetail, ThreadFilter, ThreadPage, ThreadSummary,
+    UidEntry,
 };
 pub use repo::{MAX_OUTBOX_ROWS, UNCERTAIN_AFTER_CRASH};
 pub use rules::{RULE_ALL_CURSOR_KEY_PREFIX, RULE_FORWARD_KEY_PREFIX, RULE_GUARD_KEY_PREFIX, RULE_RUN_MODE_KEY_PREFIX, RULE_RUN_UNDONE_KEY_PREFIX};
@@ -82,7 +84,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Schema version this build understands. Bump together with [`MIGRATIONS`].
-const SCHEMA_VERSION: u32 = 10;
+const SCHEMA_VERSION: u32 = 11;
 
 /// `meta` key that stores the highest label number ever allocated. It only ever grows, so a deleted
 /// label id is never handed out again.
@@ -502,6 +504,28 @@ CREATE TABLE correspondents(
     PRIMARY KEY(account_id, address)
 ) WITHOUT ROWID;
 CREATE INDEX correspondents_recent ON correspondents(account_id, last_date DESC);
+"#,
+    // v11: pending IMAP write-back intents (flags STORE and folder MOVE/COPY+EXPUNGE), one
+    // coalesced row per message and kind. No credential ever lives here: the intent names the
+    // local message and its source UID, and the account cascade removes it with the account.
+    r#"
+CREATE TABLE IF NOT EXISTS imap_intents (
+    id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    source_folder_id TEXT NOT NULL,
+    source_uid INTEGER NOT NULL,
+    target_folder_id TEXT,
+    unread INTEGER,
+    starred INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_imap_intents_account ON imap_intents(account_id, created_at, id);
+CREATE INDEX IF NOT EXISTS idx_imap_intents_message ON imap_intents(message_id);
 "#,
 ];
 

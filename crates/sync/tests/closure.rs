@@ -49,8 +49,8 @@ fn a_message_moved_between_folders_keeps_its_labels_and_read_state() {
     let message = message_by_header(&store, "synthetic-1@example.test");
     assert!(!message.summary.unread);
     label(&store, &message.summary.id);
-    // A local read edit that the server does not know about. The move must not replace it with the
-    // server's \Seen.
+    // With no pending local write-back intent, the server is the source of truth for flags
+    // (ADR-0003) while local labels survive the move without creating a duplicate row.
     store.set_flags(std::slice::from_ref(&message.summary.id), FlagUpdate { unread: Some(true), starred: None }).expect("local read edit");
 
     let server = RunningServer::start(vec![inbox(Vec::new()), archive(vec![TestMessage::synthetic(synthetic_message(1)).with_flags(&["\\Seen"])])]);
@@ -62,7 +62,7 @@ fn a_message_moved_between_folders_keeps_its_labels_and_read_state() {
     let moved = store.get_message(&message.summary.id).expect("read").expect("the message survived");
     assert_eq!(moved.summary.folder_id, folder(&store, "Archive").id);
     assert_eq!(store.labels_for(&message.summary.id).expect("labels"), vec!["lbl_1".to_owned()], "the label was lost with the old row");
-    assert!(moved.summary.unread, "the local read state was replaced by the server's flags");
+    assert!(!moved.summary.unread, "the server's \\Seen flag should reconcile when no local intent is pending");
 }
 
 #[test]
