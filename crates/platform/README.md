@@ -10,8 +10,8 @@ The crate owns two seams: the **store key** and **account credentials**.
 - `Keyring::system()` resolves the production lock path; `Keyring::at(path)` is the test/embedding
   form with an explicit path. Both expose the same operations.
 - `load_or_create_key(scope) -> Result<StoreKey, PlatformError>` reads a 32-byte secret from the OS
-  keyring (Windows Credential Manager: service `postino`, user = `scope`). On first use it generates
-  the key with `getrandom` and stores it.
+  keyring (Windows Credential Manager or the freedesktop Secret Service: service `postino`,
+  user = `scope`). On first use it generates the key with `getrandom` and stores it.
 - `store_secret(scope, &[u8])`, `load_secret(scope) -> Option<Zeroizing<Vec<u8>>>` and
   `delete_secret(scope)` own every account credential. A write is read back (in a `Zeroizing`
   buffer) before it reports success; a missing secret is `Ok(None)`; deleting a missing secret is a
@@ -31,10 +31,14 @@ The crate owns two seams: the **store key** and **account credentials**.
   A key read-back mismatch adopts the stable 32-byte key the vault actually holds; a vault that keeps
   changing fails closed after one retry. A generic secret that does not read back is an error, never
   silently accepted.
-- **The only native backend in this build is Windows Credential Manager**
-  (`windows-native-keyring-store`). On macOS and Linux `install_native_store` returns
-  `PlatformError::Unsupported`, so the store key and every account credential fail closed at this
-  seam; there is no weaker file fallback. Their native keychains land with the packaging milestone.
+- **The native backends are Windows Credential Manager** (`windows-native-keyring-store`) and, on
+  Linux, the freedesktop Secret Service (`zbus-secret-service-keyring-store`, ADR-0008). On macOS
+  `install_native_store` returns `PlatformError::Unsupported`, so the store key and every account
+  credential fail closed at this seam; there is no weaker file fallback. The macOS keychain lands
+  with the packaging milestone. On Linux the native store is installed only when no default store is
+  set, so the tests' `keyring_core::mock` always wins and no test opens a session bus. Linux values
+  are `b64:` base64 text because KWallet accepts only UTF-8; a value without the marker is read
+  verbatim.
 - `postino-store` never reads a keyring. It accepts a `postino_store::StoreKey`; the app maps
   `platform::StoreKey::as_bytes()` into it. That separation is what lets the store tests run with a
   random in-memory key.

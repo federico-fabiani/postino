@@ -60,9 +60,11 @@ rustls-native-certs = "0.8"
 # network tests
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
 
-# keyring
+# keyring. The Windows and Linux backends are both opt-in in `postino-platform`; see
+# docs/decisions/0008-linux-keyring.md for the Linux store and its base64 text encoding.
 keyring-core = "1"
 windows-native-keyring-store = "1"
+zbus-secret-service-keyring-store = { version = "1", default-features = false, features = ["rt-tokio-crypto-rust"] }
 
 # store
 rusqlite = { version = "0.41", default-features = false, features = ["bundled-sqlcipher-vendored-openssl"] }

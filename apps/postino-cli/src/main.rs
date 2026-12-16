@@ -1398,10 +1398,10 @@ fn run_daemon_settings(
 }
 
 fn run_autostart(cli: &Cli, paths: &DaemonPaths, command: &AutostartCommand) -> Result<()> {
-    use postino_platform::{Autostart, RegistryAutostart, autostart_command};
-    // `status` and `off` read or delete the registry value only: they must work when the daemon
+    use postino_platform::{Autostart, SystemAutostart, autostart_command};
+    // `status` and `off` only read or delete the per-user entry: they must work when the daemon
     // binary is missing or was started from a relative path. Only `on` needs a launch command.
-    let (command_line, registry_command) = match command {
+    let (command_line, entry_command) = match command {
         AutostartCommand::On => {
             let executable = daemon_binary()?;
             let executable = absolute_path(&executable, "il percorso del daemon")?;
@@ -1411,10 +1411,20 @@ fn run_autostart(cli: &Cli, paths: &DaemonPaths, command: &AutostartCommand) -> 
         }
         AutostartCommand::Status | AutostartCommand::Off => (None, String::new()),
     };
-    let autostart = match autostart_test_key() {
-        Some(key) => RegistryAutostart::for_key(registry_command, key),
-        None => RegistryAutostart::for_current_user(registry_command),
+    // Debug builds redirect the entry to a throwaway key or file so integration tests never touch
+    // the real per-user autostart value.
+    #[cfg(windows)]
+    let autostart: Box<dyn Autostart> = match autostart_test_key() {
+        Some(key) => Box::new(postino_platform::RegistryAutostart::for_key(entry_command, key)),
+        None => Box::new(SystemAutostart::for_current_user(entry_command)),
     };
+    #[cfg(target_os = "linux")]
+    let autostart: Box<dyn Autostart> = match autostart_test_file() {
+        Some(file) => Box::new(postino_platform::XdgAutostart::at(file, entry_command)),
+        None => Box::new(SystemAutostart::for_current_user(entry_command)),
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let autostart: Box<dyn Autostart> = Box::new(SystemAutostart::for_current_user(entry_command));
     let status = match command {
         AutostartCommand::Status => autostart.status(),
         AutostartCommand::On => autostart.enable(),
@@ -1469,13 +1479,24 @@ fn absolute_path(path: &std::path::Path, what: &str) -> Result<PathBuf> {
 
 /// Debug builds let the CLI integration tests redirect the Run key to a throwaway HKCU key. Release
 /// builds always use the real per-user value.
-#[cfg(debug_assertions)]
+#[cfg(all(windows, debug_assertions))]
 fn autostart_test_key() -> Option<String> {
     std::env::var("POSTINO_AUTOSTART_KEY").ok().filter(|key| !key.is_empty())
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(all(windows, not(debug_assertions)))]
 fn autostart_test_key() -> Option<String> {
+    None
+}
+
+/// The Linux counterpart: a temporary `.desktop` file instead of the real XDG entry.
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn autostart_test_file() -> Option<PathBuf> {
+    std::env::var_os("POSTINO_AUTOSTART_FILE").map(PathBuf::from).filter(|path| !path.as_os_str().is_empty())
+}
+
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+fn autostart_test_file() -> Option<PathBuf> {
     None
 }
 

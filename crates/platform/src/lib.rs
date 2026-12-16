@@ -45,9 +45,14 @@
 //! Tests install `keyring_core::mock`, build a [`Keyring::at`] with a temporary lock path and never
 //! touch the real vault or `%LOCALAPPDATA%\Postino`.
 //!
+//! On Linux the vault is the freedesktop Secret Service and the values are stored as `b64:` base64
+//! text, because KWallet only accepts UTF-8; [`encode_secret`] and [`decode_secret`] are the only
+//! code that knows the format. Every other platform stores the bytes verbatim.
+//!
 //! The same rule applies to the OS surfaces added in P10b1: [`tray`], [`autostart`] and [`notify`]
 //! are seams with recorder implementations. Headless tests never need Explorer, the notification
-//! area or the real Run key; the Windows adapter lives only in `src/win32.rs`.
+//! area or the real autostart entry; the Windows tray adapter lives only in `src/win32.rs`, and
+//! autostart is the registry `Run` value on Windows or an XDG `.desktop` file on Linux.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -57,7 +62,10 @@ pub mod tray;
 #[cfg(windows)]
 mod win32;
 
-pub use autostart::{Autostart, AutostartError, AutostartStatus, RecorderAutostart, RegistryAutostart, autostart_command};
+pub use autostart::{
+    AUTOSTART_FILE, AUTOSTART_KEY, AUTOSTART_VALUE, Autostart, AutostartError, AutostartStatus, RecorderAutostart, RegistryAutostart,
+    SystemAutostart, XdgAutostart, autostart_command, escape_exec, unescape_exec,
+};
 pub use notify::{MAX_NOTICE_BODY_CHARS, MAX_NOTICE_TITLE_CHARS, Notice, Notifier, NotifyError, RecorderNotifier};
 pub use tray::{RecorderTray, Tray, TrayAction, TrayError, TrayLaunch, TrayState};
 #[cfg(windows)]
@@ -301,14 +309,12 @@ impl Keyring {
         // another process's key between its write and its read-back, while this process then wrote a
         // second key over it.
         let _lock = lock_first_run(&self.lock_path)?;
-        match entry.get_secret() {
-            Ok(secret) => return store_key_from(scope, Zeroizing::new(secret)),
-            Err(KeyringError::NoEntry) => {}
-            Err(error) => return Err(vault_error(scope, &error)),
+        if let Some(secret) = read_secret(scope, &entry)? {
+            return store_key_from(scope, secret);
         }
         for _ in 0..CREATE_ATTEMPTS {
             let key = StoreKey::generate()?;
-            entry.set_secret(key.as_bytes()).map_err(|error| vault_error(scope, &error))?;
+            write_secret(scope, &entry, key.as_bytes())?;
             let read_back = read_key(scope, &entry)?;
             if read_back == key {
                 return Ok(key);
@@ -333,13 +339,17 @@ impl Keyring {
         validate_scope(scope)?;
         let entry = keyring_entry(scope)?;
         let _lock = lock_first_run(&self.lock_path)?;
-        entry.set_secret(secret).map_err(|error| vault_error(scope, &error))?;
-        match entry.get_secret() {
-            Ok(read_back) => {
-                let read_back = Zeroizing::new(read_back);
-                if read_back.as_slice() == secret { Ok(()) } else { Err(PlatformError::ReadBackMismatch { scope: scope.to_owned() }) }
+        write_secret(scope, &entry, secret)?;
+        match read_secret(scope, &entry) {
+            Ok(Some(read_back)) => {
+                if read_back.as_slice() == secret {
+                    Ok(())
+                } else {
+                    Err(PlatformError::ReadBackMismatch { scope: scope.to_owned() })
+                }
             }
-            Err(error) => Err(vault_error(scope, &error)),
+            Ok(None) => Err(PlatformError::ReadBackMismatch { scope: scope.to_owned() }),
+            Err(error) => Err(error),
         }
     }
 
@@ -351,11 +361,7 @@ impl Keyring {
         validate_scope(scope)?;
         let entry = keyring_entry(scope)?;
         let _lock = lock_first_run(&self.lock_path)?;
-        match entry.get_secret() {
-            Ok(secret) => Ok(Some(Zeroizing::new(secret))),
-            Err(KeyringError::NoEntry) => Ok(None),
-            Err(error) => Err(vault_error(scope, &error)),
-        }
+        read_secret(scope, &entry)
     }
 
     /// Delete one secret. Deleting a missing entry is a success, so callers can retry a cleanup.
@@ -397,8 +403,9 @@ pub fn delete_secret(scope: &str) -> Result<(), PlatformError> {
 }
 
 fn read_key(scope: &str, entry: &Entry) -> Result<StoreKey, PlatformError> {
-    let secret = entry.get_secret().map_err(|error| vault_error(scope, &error))?;
-    store_key_from(scope, Zeroizing::new(secret))
+    let secret = read_secret(scope, entry)?
+        .ok_or_else(|| PlatformError::Vault { scope: scope.to_owned(), detail: "the store key disappeared while reading it back".to_owned() })?;
+    store_key_from(scope, secret)
 }
 
 fn default_lock_path() -> Result<PathBuf, PlatformError> {
@@ -423,6 +430,70 @@ fn lock_first_run(path: &Path) -> Result<File, PlatformError> {
 
 fn vault_error(scope: &str, error: &KeyringError) -> PlatformError {
     PlatformError::Vault { scope: scope.to_owned(), detail: error.to_string() }
+}
+
+/// Prefix that marks a base64-encoded secret in a text-only vault.
+#[cfg(target_os = "linux")]
+const SECRET_TEXT_PREFIX: &[u8] = b"b64:";
+
+/// Turn a binary secret into the bytes the vault stores.
+///
+/// Windows Credential Manager keeps arbitrary blobs, so nothing changes there. Secret Service
+/// implementations backed by KWallet only accept UTF-8 text, so the Linux backend writes
+/// `b64:` + standard base64 instead: the 256-bit store key and every password round-trip
+/// byte-for-byte, and the marker keeps an encoded value from being mistaken for a raw one.
+#[cfg(target_os = "linux")]
+fn encode_secret(secret: &[u8]) -> Zeroizing<Vec<u8>> {
+    use base64::Engine as _;
+
+    let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(secret));
+    let mut stored = Zeroizing::new(Vec::with_capacity(SECRET_TEXT_PREFIX.len().saturating_add(encoded.len())));
+    stored.extend_from_slice(SECRET_TEXT_PREFIX);
+    stored.extend_from_slice(encoded.as_bytes());
+    stored
+}
+
+#[cfg(not(target_os = "linux"))]
+fn encode_secret(secret: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(secret.to_vec())
+}
+
+/// Read back what [`encode_secret`] wrote. An unprefixed value is returned unchanged so a vault
+/// written by another tool (or by a future version) is never silently mistranslated.
+#[cfg(target_os = "linux")]
+fn decode_secret(stored: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, ()> {
+    use base64::Engine as _;
+
+    let mut stored = stored;
+    if !stored.starts_with(SECRET_TEXT_PREFIX) {
+        return Ok(Zeroizing::new(stored));
+    }
+    let encoded = stored.get(SECRET_TEXT_PREFIX.len()..).unwrap_or_default();
+    let decoded = base64::engine::general_purpose::STANDARD.decode(encoded);
+    stored.zeroize();
+    decoded.map(Zeroizing::new).map_err(|_| ())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn decode_secret(stored: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, ()> {
+    Ok(Zeroizing::new(stored))
+}
+
+/// Write one secret through the platform encoding. The caller holds the first-run lock.
+fn write_secret(scope: &str, entry: &Entry, secret: &[u8]) -> Result<(), PlatformError> {
+    let stored = encode_secret(secret);
+    entry.set_secret(stored.as_slice()).map_err(|error| vault_error(scope, &error))
+}
+
+/// Read one secret through the platform decoding. `None` is a missing entry, not an error.
+fn read_secret(scope: &str, entry: &Entry) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
+    match entry.get_secret() {
+        Ok(stored) => decode_secret(stored)
+            .map(Some)
+            .map_err(|()| PlatformError::Vault { scope: scope.to_owned(), detail: "the vault value is not a readable Postino secret".to_owned() }),
+        Err(KeyringError::NoEntry) => Ok(None),
+        Err(error) => Err(vault_error(scope, &error)),
+    }
 }
 
 fn store_key_from(scope: &str, secret: Zeroizing<Vec<u8>>) -> Result<StoreKey, PlatformError> {
@@ -454,7 +525,17 @@ fn install_native_store() -> Result<(), PlatformError> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn install_native_store() -> Result<(), PlatformError> {
+    // Secret Service over the session bus (GNOME Keyring, KWallet through ksecretd, or KeePassXC).
+    // The connection is opened once per process; a missing or locked session bus is a readable
+    // `Store` error, never a plaintext fallback.
+    let store = zbus_secret_service_keyring_store::Store::new().map_err(|error| PlatformError::Store { detail: error.to_string() })?;
+    keyring_core::set_default_store(store);
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn install_native_store() -> Result<(), PlatformError> {
     Err(PlatformError::Unsupported)
 }
@@ -495,8 +576,11 @@ mod tests {
         (dir, path)
     }
 
+    /// What a second process sees after decoding: the raw key or credential, not the vault encoding.
     fn secret(scope: &str) -> Vec<u8> {
-        Entry::new(KEYRING_SERVICE, scope).expect("entry").get_secret().unwrap_or_else(|error| panic!("no secret for {scope:?}: {error}"))
+        let stored =
+            Entry::new(KEYRING_SERVICE, scope).expect("entry").get_secret().unwrap_or_else(|error| panic!("no secret for {scope:?}: {error}"));
+        decode_secret(stored).expect("the vault value decodes").to_vec()
     }
 
     /// A credential that accepts writes and then always returns a different, stable key.
@@ -976,5 +1060,27 @@ mod tests {
         let error = Keyring::at(&lock).store_secret("account:acc_foreign:imap", b"my password").expect_err("a different value must not be accepted");
         assert!(matches!(error, PlatformError::ReadBackMismatch { .. }), "{error}");
         assert!(!error.to_string().contains("my password"), "{error}");
+    }
+
+    /// Secret Service backends backed by KWallet only accept UTF-8 text, so the Linux store codes
+    /// every secret as marked base64. The round trip must preserve arbitrary bytes, including NUL.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_byte_survives_the_linux_text_encoding() {
+        let bytes: Vec<u8> = (0..=255u8).collect();
+        let stored = encode_secret(&bytes);
+        assert!(stored.starts_with(SECRET_TEXT_PREFIX));
+        assert!(std::str::from_utf8(&stored).is_ok(), "the vault value must be valid UTF-8");
+        let decoded = decode_secret(stored.to_vec()).expect("a marked value decodes");
+        assert_eq!(decoded.as_slice(), bytes.as_slice());
+    }
+
+    /// A value written by another tool (or a future version) has no marker and must pass through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unmarked_vault_value_is_used_verbatim() {
+        let decoded = decode_secret(b"plain password".to_vec()).expect("unmarked");
+        assert_eq!(decoded.as_slice(), b"plain password");
+        assert!(decode_secret(b"b64:not base64!".to_vec()).is_err());
     }
 }
