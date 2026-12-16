@@ -27,6 +27,7 @@
 mod blocks;
 mod calendar;
 mod compose;
+mod deliverability;
 mod encode;
 mod error;
 mod headers;
@@ -50,6 +51,7 @@ pub use calendar::{
     parse_invite, reply_calendar,
 };
 pub use compose::{ComposedEmail, MAX_COMPOSE_SOURCE_BYTES, compile_html_email};
+pub use deliverability::{DeliverabilityWarning, WarningSeverity, check_deliverability};
 pub use error::MimeError;
 pub use headers::Headers;
 pub use html_text::html_to_text;

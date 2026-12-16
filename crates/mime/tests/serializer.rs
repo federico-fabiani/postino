@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use postino_mime::{Envelope, Limits, Mailbox, MimeError, OutgoingAttachment, OutgoingMessage, parse, sanitize_html, serialize};
+use postino_mime::{Envelope, Limits, Mailbox, MimeError, OutgoingAttachment, OutgoingMessage, parse, serialize};
 
 fn date() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-10-25T10:42:00Z").expect("date").with_timezone(&Utc)
@@ -53,8 +53,8 @@ fn round_trip_preserves_the_contract() {
     assert_eq!(parsed.cc[0].address, "ufficio@example.it");
     assert!(parsed.bcc.is_empty());
     assert_eq!(normalize_newlines(parsed.text.as_deref().expect("text")), normalize_newlines(&message.text));
-    let expected_html = sanitize_html(message.html.as_deref().expect("html"), Limits::default().max_html_bytes);
-    assert_eq!(parsed.html.as_deref(), Some(expected_html.html.as_str()));
+    let expected_html = message.html.as_deref().expect("html");
+    assert_eq!(parsed.html.as_deref(), Some(expected_html));
     assert_eq!(parsed.attachments.len(), 1);
     assert_eq!(parsed.attachments[0].filename, message.attachments[0].filename);
     assert_eq!(parsed.attachments[0].mime, "application/pdf");
@@ -296,8 +296,8 @@ fn html_without_attachments_uses_multipart_alternative() {
     assert!(!unfolded.contains("multipart/mixed"), "{raw}");
     let parsed = parse(&serialized.raw, &Limits::default()).expect("parse");
     assert_eq!(normalize_newlines(parsed.text.as_deref().expect("text")), normalize_newlines(&message.text));
-    let expected_html = sanitize_html(message.html.as_deref().expect("html"), Limits::default().max_html_bytes);
-    assert_eq!(parsed.html.as_deref(), Some(expected_html.html.as_str()));
+    let expected_html = message.html.as_deref().expect("html");
+    assert_eq!(parsed.html.as_deref(), Some(expected_html));
     assert!(parsed.attachments.is_empty());
 }
 
@@ -325,4 +325,113 @@ fn inline_content_id_round_trips() {
     let parsed = parse(&serialized.raw, &Limits::default()).expect("parse");
     assert_eq!(parsed.attachments[0].content_id.as_deref(), Some("logo@example.com"));
     assert_eq!(parsed.attachments[0].disposition, postino_mime::Disposition::Inline);
+}
+
+#[test]
+fn inline_attachment_without_regular_uses_alternative_root_with_related() {
+    let mut message = message();
+    message.attachments = vec![OutgoingAttachment {
+        filename: "logo.png".to_owned(),
+        mime: "image/png".to_owned(),
+        data: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff],
+        content_id: Some("logo@example.com".to_owned()),
+    }];
+    let serialized = serialize(&message).expect("serialize");
+    let raw = raw_text(&serialized);
+    let unfolded = raw.replace("\r\n ", " ");
+    assert!(unfolded.contains("Content-Type: multipart/alternative; boundary=\"=_postino_"), "{raw}");
+    assert!(!unfolded.contains("multipart/mixed"), "{raw}");
+    assert!(unfolded.contains("Content-Type: multipart/related; boundary=\"=_postino_"), "{raw}");
+    let plain = unfolded.find("Content-Type: text/plain; charset=utf-8").expect("text/plain part");
+    let related = unfolded.find("Content-Type: multipart/related; boundary=").expect("related part");
+    let html = unfolded.find("Content-Type: text/html; charset=utf-8").expect("text/html part");
+    let image = unfolded.find("Content-Type: image/png").expect("image part");
+    assert!(plain < related, "text/plain must precede multipart/related: {raw}");
+    assert!(related < html && html < image, "text/html and the inline image belong inside multipart/related: {raw}");
+    assert!(unfolded.contains("Content-Disposition: inline; filename=\"logo.png\""), "{raw}");
+    assert!(unfolded.contains("Content-ID: <logo@example.com>"), "{raw}");
+
+    let parsed = parse(&serialized.raw, &Limits::default()).expect("parse");
+    assert_eq!(parsed.attachments.len(), 1);
+    assert_eq!(parsed.attachments[0].content_id.as_deref(), Some("logo@example.com"));
+    assert_eq!(parsed.attachments[0].disposition, postino_mime::Disposition::Inline);
+}
+
+#[test]
+fn inline_attachment_and_regular_attachment_share_mixed_root() {
+    let mut message = message();
+    message.attachments = vec![
+        OutgoingAttachment {
+            filename: "logo.png".to_owned(),
+            mime: "image/png".to_owned(),
+            data: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff],
+            content_id: Some("logo@example.com".to_owned()),
+        },
+        OutgoingAttachment {
+            filename: "report.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            data: b"%PDF-1.4\n%EOF\n".to_vec(),
+            content_id: None,
+        },
+    ];
+    let serialized = serialize(&message).expect("serialize");
+    let raw = raw_text(&serialized);
+    let unfolded = raw.replace("\r\n ", " ");
+    assert!(unfolded.contains("Content-Type: multipart/mixed; boundary=\"=_postino_"), "{raw}");
+    let mixed = unfolded.find("Content-Type: multipart/mixed; boundary=").expect("mixed root");
+    let alternative = unfolded.find("Content-Type: multipart/alternative; boundary=").expect("alternative part");
+    let plain = unfolded.find("Content-Type: text/plain; charset=utf-8").expect("text/plain part");
+    let related = unfolded.find("Content-Type: multipart/related; boundary=").expect("related part");
+    let html = unfolded.find("Content-Type: text/html; charset=utf-8").expect("text/html part");
+    let image = unfolded.find("Content-Type: image/png").expect("image part");
+    let pdf = unfolded.find("Content-Type: application/pdf").expect("pdf part");
+    assert!(mixed < alternative, "{raw}");
+    assert!(alternative < plain && plain < related, "{raw}");
+    assert!(related < html && html < image, "{raw}");
+    assert!(image < pdf, "regular attachments belong in the outer multipart/mixed: {raw}");
+    assert!(unfolded.contains("Content-Disposition: inline; filename=\"logo.png\""), "{raw}");
+    assert!(unfolded.contains("Content-ID: <logo@example.com>"), "{raw}");
+    assert!(unfolded.contains("Content-Disposition: attachment; filename=\"report.pdf\""), "{raw}");
+
+    let parsed = parse(&serialized.raw, &Limits::default()).expect("parse");
+    assert_eq!(parsed.attachments.len(), 2);
+    let inline = parsed.attachments.iter().find(|attachment| attachment.filename == "logo.png").expect("inline image");
+    assert_eq!(inline.disposition, postino_mime::Disposition::Inline);
+    assert_eq!(inline.content_id.as_deref(), Some("logo@example.com"));
+    let regular = parsed.attachments.iter().find(|attachment| attachment.filename == "report.pdf").expect("regular pdf");
+    assert_eq!(regular.disposition, postino_mime::Disposition::Attachment);
+    assert!(regular.content_id.is_none());
+}
+
+fn quoted_printable_part_body<'a>(raw: &'a str, content_type: &str) -> &'a str {
+    let marker = format!("Content-Type: {content_type}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n");
+    let start = raw.find(&marker).unwrap_or_else(|| panic!("missing {content_type} part")) + marker.len();
+    let rest = &raw[start..];
+    let end = rest.find("\r\n--").unwrap_or(rest.len());
+    &rest[..end]
+}
+
+#[test]
+fn quoted_printable_parts_stay_within_76_bytes() {
+    let long_url = format!("https://example.com/{}", "a".repeat(280));
+    assert_eq!(long_url.len(), 300);
+    let accented = "Città è già pronta: perché sì, però così. ".repeat(8);
+    let mut message = message();
+    message.attachments.clear();
+    message.text = format!("{long_url}\r\n{accented}\r\nspazio finale \t\r\n");
+    message.html = Some(format!("<p>{accented}</p><p><a href=\"{long_url}\">{long_url}</a></p><div>{}</div>", "è".repeat(60)));
+    let serialized = serialize(&message).expect("serialize");
+    let raw = raw_text(&serialized);
+    for content_type in ["text/plain; charset=utf-8", "text/html; charset=utf-8"] {
+        let body = quoted_printable_part_body(&raw, content_type);
+        assert!(!body.is_empty(), "{content_type}");
+        assert!(body.contains("=\r\n"), "{content_type} should contain soft line breaks");
+        for line in body.split("\r\n") {
+            assert!(line.len() <= 76, "{content_type} line is {} bytes: {line}", line.len());
+        }
+    }
+    let parsed = parse(&serialized.raw, &Limits::default()).expect("parse");
+    assert_eq!(normalize_newlines(parsed.text.as_deref().expect("text")), normalize_newlines(&message.text));
+    let expected_html = message.html.as_deref().expect("html");
+    assert_eq!(parsed.html.as_deref(), Some(expected_html));
 }

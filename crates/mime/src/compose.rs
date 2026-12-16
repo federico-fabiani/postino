@@ -16,12 +16,12 @@ const MAX_LINK_CHARS: usize = 2048;
 /// Largest link label accepted; also bounds the search for `](` so a body full of brackets cannot
 /// turn inline formatting into quadratic work.
 const MAX_LINK_LABEL_BYTES: usize = 512;
+/// Largest `cid:` identifier accepted in an inline image.
+const MAX_CID_ID_BYTES: usize = 128;
 
-const FONT: &str = "font-family:Inter,Arial,Helvetica,sans-serif";
-const TEXT: &str = "color:#173D32";
-const MUTED: &str = "color:#4A5B53";
-const BORDER: &str = "border:1px solid #D9CDB8";
-const PANEL: &str = "background-color:#F5EBD6";
+const BORDER: &str = "border:1px solid #D0D7DE";
+const BODY_STYLE: &str =
+    "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.55;margin:0;padding:0;";
 
 /// One compiled body: the HTML part and the text alternative generated from the same blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,17 +44,9 @@ pub fn compile_html_email(source: &str) -> Result<ComposedEmail, MimeError> {
     let lines = normalized.split('\n').collect::<Vec<_>>();
     let mut html = String::with_capacity(normalized.len().saturating_add(1024));
     let mut text = String::with_capacity(normalized.len());
-    html.push_str(
-        "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" width=\"100%\" data-postino-compose=\"v1\" style=\"",
-    );
-    html.push_str(PANEL);
-    html.push_str(";\"><tr><td align=\"center\" style=\"padding:24px 12px;\"><table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\" width=\"100%\" style=\"max-width:640px;");
-    html.push_str(PANEL);
-    html.push_str(";border-radius:8px;\"><tr><td style=\"padding:28px;");
-    html.push_str(FONT);
-    html.push_str(";font-size:15px;line-height:1.55;");
-    html.push_str(TEXT);
-    html.push_str(";\">");
+    html.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body data-postino-compose=\"v1\" style=\"");
+    html.push_str(BODY_STYLE);
+    html.push_str("\">");
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
@@ -75,9 +67,27 @@ pub fn compile_html_email(source: &str) -> Result<ComposedEmail, MimeError> {
             continue;
         }
         if trimmed == "---" || trimmed == "***" {
-            html.push_str("<div style=\"border-top:1px solid #D9CDB8;margin:18px 0;\"></div>");
+            html.push_str("<div style=\"border-top:1px solid #D0D7DE;margin:16px 0;\"></div>");
             text.push_str("--------------------------------\n");
             index += 1;
+            continue;
+        }
+        if task_item(line).is_some() {
+            let mut items = Vec::new();
+            while index < lines.len() {
+                let Some((checked, item)) = task_item(lines[index]) else {
+                    break;
+                };
+                items.push((checked, item.to_owned()));
+                index += 1;
+            }
+            push_task_list(&mut html, &items);
+            for (checked, item) in &items {
+                text.push_str(if *checked { "[x] " } else { "[ ] " });
+                text.push_str(&inline_text(item));
+                text.push('\n');
+            }
+            text.push('\n');
             continue;
         }
         if is_bullet(line) {
@@ -121,9 +131,7 @@ pub fn compile_html_email(source: &str) -> Result<ComposedEmail, MimeError> {
                 quotes.push(next.to_owned());
                 index += 1;
             }
-            html.push_str("<blockquote style=\"margin:0 0 14px 0;padding:2px 0 2px 12px;border-left:3px solid #E4B96A;");
-            html.push_str(MUTED);
-            html.push_str(";\">");
+            html.push_str("<blockquote style=\"border-left:3px solid #D0D7DE;padding:2px 0 2px 12px;margin:0 0 12px 0;opacity:0.85;\">");
             for (position, quote) in quotes.iter().enumerate() {
                 if position > 0 {
                     html.push_str("<br>");
@@ -174,7 +182,7 @@ pub fn compile_html_email(source: &str) -> Result<ComposedEmail, MimeError> {
         text.push_str(&paragraph.iter().map(|part| inline_text(part)).collect::<Vec<_>>().join("\n"));
         text.push_str("\n\n");
     }
-    html.push_str("</td></tr></table></td></tr></table>");
+    html.push_str("</body></html>");
     let text = text.trim_end().to_owned();
     Ok(ComposedEmail { html, text })
 }
@@ -209,8 +217,23 @@ fn heading(line: &str) -> Option<(usize, &str)> {
 }
 
 fn is_bullet(line: &str) -> bool {
+    if task_item(line).is_some() {
+        return false;
+    }
     let trimmed = line.trim_start();
     trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("• ")
+}
+
+fn task_item(line: &str) -> Option<(bool, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("- ")?;
+    if let Some(item) = rest.strip_prefix("[ ] ") {
+        Some((false, item))
+    } else if let Some(item) = rest.strip_prefix("[x] ").or_else(|| rest.strip_prefix("[X] ")) {
+        Some((true, item))
+    } else {
+        None
+    }
 }
 
 fn strip_bullet(line: &str) -> &str {
@@ -231,6 +254,7 @@ fn starts_block(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.starts_with("```")
         || heading(trimmed).is_some()
+        || task_item(line).is_some()
         || is_bullet(line)
         || numbered_item(line).is_some()
         || trimmed.starts_with("> ")
@@ -322,17 +346,24 @@ fn push_heading(html: &mut String, level: usize, text: &str) {
     };
     html.push_str("<h");
     html.push_str(&level.to_string());
-    html.push_str(" style=\"margin:0 0 12px 0;");
-    html.push_str(FONT);
-    html.push_str(";font-size:");
+    html.push_str(" style=\"margin:0 0 12px 0;font-size:");
     html.push_str(&size.to_string());
-    html.push_str("px;line-height:1.3;font-weight:600;");
-    html.push_str(TEXT);
-    html.push_str(";\">");
+    html.push_str("px;line-height:1.3;font-weight:600;\">");
     push_inline(html, text);
     html.push_str("</h");
     html.push_str(&level.to_string());
     html.push('>');
+}
+
+fn push_task_list(html: &mut String, items: &[(bool, String)]) {
+    html.push_str("<ul style=\"list-style:none;padding-left:0;margin:0 0 12px 0;\">");
+    for (checked, item) in items {
+        html.push_str("<li style=\"margin:0 0 4px 0;\">");
+        html.push_str(if *checked { "&#9745; " } else { "&#9744; " });
+        push_inline(html, item);
+        html.push_str("</li>");
+    }
+    html.push_str("</ul>");
 }
 
 fn push_list(html: &mut String, ordered: bool, items: &[String]) {
@@ -351,31 +382,19 @@ fn push_list(html: &mut String, ordered: bool, items: &[String]) {
 }
 
 fn push_pre(html: &mut String, code: &str) {
-    html.push_str("<pre style=\"margin:0 0 14px 0;padding:12px;");
-    html.push_str(PANEL);
-    html.push_str(";border-radius:6px;overflow:auto;");
-    html.push_str(FONT);
-    html.push_str(";font-family:'JetBrains Mono',Consolas,monospace;font-size:13px;line-height:1.45;");
-    html.push_str(TEXT);
-    html.push_str(";\"><code>");
+    html.push_str("<pre style=\"border:1px solid #D0D7DE;border-radius:4px;padding:10px 12px;margin:0 0 14px 0;overflow:auto;font-family:'JetBrains Mono',Consolas,monospace;font-size:13px;line-height:1.45;\"><code>");
     escape_into(html, code);
     html.push_str("</code></pre>");
 }
 
 fn push_table(html: &mut String, table: &Table) {
-    html.push_str("<table cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\" border-collapse:collapse;width:100%;margin:0 0 16px 0;");
-    html.push_str(FONT);
-    html.push_str(";font-size:14px;line-height:1.45;");
-    html.push_str(TEXT);
-    html.push_str(";\"><thead><tr>");
+    html.push_str("<table cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:collapse;width:100%;margin:0 0 16px 0;font-size:14px;line-height:1.45;\"><thead><tr>");
     for (position, header) in table.headers.iter().enumerate() {
         let align = table.aligns.get(position).copied().unwrap_or(Align::Left).css();
         html.push_str("<th style=\"");
         html.push_str(BORDER);
         html.push_str(";padding:8px 10px;text-align:");
         html.push_str(align);
-        html.push(';');
-        html.push_str(PANEL);
         html.push_str(";font-weight:600;\">");
         push_inline(html, header);
         html.push_str("</th>");
@@ -407,6 +426,29 @@ fn push_inline(html: &mut String, source: &str) {
     let mut rest = source;
     let can_link = source.contains("](");
     while !rest.is_empty() {
+        if can_link && let Some((alt, url, consumed)) = image_marker(rest) {
+            if is_valid_cid_url(url) {
+                html.push_str("<img src=\"");
+                escape_attr_into(html, url);
+                html.push_str("\" alt=\"");
+                escape_attr_into(html, alt);
+                html.push_str("\" style=\"max-width:100%;height:auto;display:block;margin:8px 0;\">");
+            } else {
+                escape_into(html, &rest[..consumed]);
+            }
+            rest = &rest[consumed..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("~~")
+            && let Some(end) = after.find("~~")
+            && end > 0
+        {
+            html.push_str("<del>");
+            escape_into(html, &after[..end]);
+            html.push_str("</del>");
+            rest = &after[end + 2..];
+            continue;
+        }
         if let Some(after) = rest.strip_prefix("**")
             && let Some(end) = after.find("**")
             && end > 0
@@ -431,9 +473,7 @@ fn push_inline(html: &mut String, source: &str) {
             && let Some(end) = after.find('`')
             && end > 0
         {
-            html.push_str("<code style=\"padding:1px 4px;");
-            html.push_str(PANEL);
-            html.push_str(";border-radius:3px;font-family:'JetBrains Mono',Consolas,monospace;font-size:13px;\">");
+            html.push_str("<code style=\"border:1px solid #D0D7DE;border-radius:3px;padding:1px 4px;font-family:'JetBrains Mono',Consolas,monospace;font-size:13px;\">");
             escape_into(html, &after[..end]);
             html.push_str("</code>");
             rest = &after[end + 1..];
@@ -447,7 +487,7 @@ fn push_inline(html: &mut String, source: &str) {
         {
             html.push_str("<a href=\"");
             escape_attr_into(html, url);
-            html.push_str("\" style=\"color:#173D32;text-decoration:underline;\">");
+            html.push_str("\" style=\"text-decoration:underline;\">");
             escape_into(html, label);
             html.push_str("</a>");
             rest = &tail[consumed..];
@@ -457,6 +497,23 @@ fn push_inline(html: &mut String, source: &str) {
         escape_char_into(html, ch);
         rest = rest.get(ch.len_utf8()..).unwrap_or("");
     }
+}
+
+fn image_marker(source: &str) -> Option<(&str, &str, usize)> {
+    let after = source.strip_prefix("![")?;
+    let (alt, tail) = link_label(after)?;
+    let (url, consumed) = link_destination(tail)?;
+    let total = 2usize.checked_add(alt.len())?.checked_add(2)?.checked_add(consumed)?;
+    Some((alt, url, total))
+}
+
+fn is_valid_cid_url(url: &str) -> bool {
+    let Some(id) = url.strip_prefix("cid:") else {
+        return false;
+    };
+    !id.is_empty()
+        && id.len() <= MAX_CID_ID_BYTES
+        && id.bytes().all(|byte| (0x21..=0x7E).contains(&byte) && !matches!(byte, b'<' | b'>' | b'"' | b'\'' | b'\\'))
 }
 
 fn link_label(after: &str) -> Option<(&str, &str)> {
@@ -485,6 +542,29 @@ fn inline_text(source: &str) -> String {
     let mut rest = source;
     let can_link = source.contains("](");
     while !rest.is_empty() {
+        if can_link && let Some((alt, url, consumed)) = image_marker(rest) {
+            if is_valid_cid_url(url) {
+                if alt.is_empty() {
+                    text.push_str("[Immagine]");
+                } else {
+                    text.push_str("[Immagine: ");
+                    text.push_str(alt);
+                    text.push(']');
+                }
+            } else {
+                text.push_str(&rest[..consumed]);
+            }
+            rest = &rest[consumed..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("~~")
+            && let Some(end) = after.find("~~")
+            && end > 0
+        {
+            text.push_str(&after[..end]);
+            rest = &after[end + 2..];
+            continue;
+        }
         if let Some(after) = rest.strip_prefix("**")
             && let Some(end) = after.find("**")
             && end > 0

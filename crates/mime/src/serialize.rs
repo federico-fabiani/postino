@@ -142,10 +142,23 @@ pub fn serialize(message: &OutgoingMessage) -> Result<Serialized, MimeError> {
     }
     bodies.extend(encoded_attachments.iter().map(|(encoded, _)| encoded.as_str()));
 
+    let inline_attachments = encoded_attachments
+        .iter()
+        .filter(|(_, attachment)| attachment.content_id.is_some())
+        .map(|(encoded, attachment)| (encoded.as_str(), *attachment))
+        .collect::<Vec<_>>();
+    let regular_attachments = encoded_attachments
+        .iter()
+        .filter(|(_, attachment)| attachment.content_id.is_none())
+        .map(|(encoded, attachment)| (encoded.as_str(), *attachment))
+        .collect::<Vec<_>>();
+
     let mixed_boundary = format!("=_postino_{base}_mixed");
     let alternative_boundary = format!("=_postino_{base}_alt");
+    let related_boundary = format!("=_postino_{base}_rel");
     let mixed_boundary = unique_boundary(&mixed_boundary, &bodies);
     let alternative_boundary = unique_boundary(&alternative_boundary, &bodies);
+    let related_boundary = unique_boundary(&related_boundary, &bodies);
 
     validate_extra_headers(&message.extra_headers)?;
 
@@ -191,6 +204,23 @@ pub fn serialize(message: &OutgoingMessage) -> Result<Serialized, MimeError> {
                 writer.blank_line();
                 writer.bytes(encoded_text.as_bytes());
             }
+        }
+    } else if let Some((encoded_html, html_encoding)) = encoded_html.as_ref().filter(|_| !inline_attachments.is_empty()) {
+        let text_part = TextPart { mime: "text/plain", encoding: text_encoding, body: &encoded_text };
+        let html_part = TextPart { mime: "text/html", encoding: html_encoding, body: encoded_html };
+        if regular_attachments.is_empty() {
+            write_alternative_with_related(&mut writer, &alternative_boundary, &text_part, &related_boundary, &html_part, &inline_attachments)?;
+        } else {
+            writer.header("Content-Type", &format!("multipart/mixed; boundary=\"{mixed_boundary}\""))?;
+            writer.blank_line();
+            writer.bytes(format!("--{mixed_boundary}\r\n").as_bytes());
+            write_alternative_with_related(&mut writer, &alternative_boundary, &text_part, &related_boundary, &html_part, &inline_attachments)?;
+            for &(encoded, attachment) in &regular_attachments {
+                writer.bytes(format!("--{mixed_boundary}\r\n").as_bytes());
+                write_attachment_part(&mut writer, attachment, encoded)?;
+                writer.bytes(b"\r\n");
+            }
+            writer.bytes(format!("--{mixed_boundary}--\r\n").as_bytes());
         }
     } else {
         writer.header("Content-Type", &format!("multipart/mixed; boundary=\"{mixed_boundary}\""))?;
@@ -243,6 +273,45 @@ fn write_multipart_body(writer: &mut Writer, boundary: &str, parts: &[TextPart<'
     for part in parts {
         writer.bytes(format!("--{boundary}\r\n").as_bytes());
         write_text_part(writer, part.mime, part.encoding, part.body)?;
+        writer.bytes(b"\r\n");
+    }
+    writer.bytes(format!("--{boundary}--\r\n").as_bytes());
+    Ok(())
+}
+
+fn write_alternative_with_related(
+    writer: &mut Writer,
+    alternative_boundary: &str,
+    text: &TextPart<'_>,
+    related_boundary: &str,
+    html: &TextPart<'_>,
+    inline_attachments: &[(&str, &PreparedAttachment)],
+) -> Result<(), MimeError> {
+    writer.header("Content-Type", &format!("multipart/alternative; boundary=\"{alternative_boundary}\""))?;
+    writer.blank_line();
+    writer.bytes(format!("--{alternative_boundary}\r\n").as_bytes());
+    write_text_part(writer, text.mime, text.encoding, text.body)?;
+    writer.bytes(b"\r\n");
+    writer.bytes(format!("--{alternative_boundary}\r\n").as_bytes());
+    write_related_part(writer, related_boundary, html, inline_attachments)?;
+    writer.bytes(format!("--{alternative_boundary}--\r\n").as_bytes());
+    Ok(())
+}
+
+fn write_related_part(
+    writer: &mut Writer,
+    boundary: &str,
+    html: &TextPart<'_>,
+    inline_attachments: &[(&str, &PreparedAttachment)],
+) -> Result<(), MimeError> {
+    writer.header("Content-Type", &format!("multipart/related; boundary=\"{boundary}\""))?;
+    writer.blank_line();
+    writer.bytes(format!("--{boundary}\r\n").as_bytes());
+    write_text_part(writer, html.mime, html.encoding, html.body)?;
+    writer.bytes(b"\r\n");
+    for &(encoded, attachment) in inline_attachments {
+        writer.bytes(format!("--{boundary}\r\n").as_bytes());
+        write_attachment_part(writer, attachment, encoded)?;
         writer.bytes(b"\r\n");
     }
     writer.bytes(format!("--{boundary}--\r\n").as_bytes());

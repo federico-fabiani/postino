@@ -32,16 +32,10 @@ pub(crate) fn quoted_printable(input: &str) -> String {
         let Some(&byte) = bytes.get(index) else {
             break;
         };
-        if byte == b'\r' {
-            if bytes.get(index + 1) == Some(&b'\n') {
-                out.push_str("\r\n");
-                line_len = 0;
-                index = index.saturating_add(2);
-                continue;
-            }
-            out.push_str("=0D");
-            line_len = line_len.saturating_add(3);
-            index = index.saturating_add(1);
+        if byte == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+            out.push_str("\r\n");
+            line_len = 0;
+            index = index.saturating_add(2);
             continue;
         }
         if byte == b'\n' {
@@ -51,7 +45,7 @@ pub(crate) fn quoted_printable(input: &str) -> String {
             continue;
         }
         let at_line_end = bytes.get(index + 1).is_none() || (bytes.get(index + 1) == Some(&b'\r') && bytes.get(index + 2) == Some(&b'\n'));
-        let literal = (0x21..=0x7e).contains(&byte) && byte != b'=' || (byte == b' ' || byte == b'\t') && !at_line_end;
+        let literal = ((0x21..=0x7e).contains(&byte) && byte != b'=') || ((byte == b' ' || byte == b'\t') && !at_line_end);
         let token_len = if literal { 1 } else { 3 };
         if line_len.saturating_add(token_len) > 75 {
             out.push_str("=\r\n");
@@ -201,6 +195,16 @@ mod tests {
             assert!(line.len() <= 76, "{} chars: {line}", line.len());
         }
         assert!(encoded.contains("=\r\n"));
+    }
+
+    #[test]
+    fn quoted_printable_keeps_lone_cr_and_trailing_whitespace_within_76() {
+        for prefix in 0..120 {
+            let text = format!("{}\r{} \tà", "x".repeat(prefix), "è".repeat(20));
+            for line in quoted_printable(&text).split("\r\n") {
+                assert!(line.len() <= 76, "prefix {prefix}: {} bytes: {line}", line.len());
+            }
+        }
     }
 
     #[test]
