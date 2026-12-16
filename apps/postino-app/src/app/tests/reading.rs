@@ -95,6 +95,98 @@ fn attachment_preview_decodes_a_small_png_and_explains_an_unsupported_pdf() {
 }
 
 #[test]
+fn attachment_strip_shows_a_thumbnail_for_images_and_keeps_the_icon_for_pdfs() {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, 8, 8);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(&[200, 60, 40, 255].repeat(64)).expect("png data");
+    }
+    let (mut app, message_id, other_id, image, pdf) = seeded_thumbnail_app("p6c-strip-thumbnails", &bytes);
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    theme::apply(&ctx, false);
+    app.open_message(message_id);
+    settle_at(&ctx, &mut app, Vec2::new(980.0, 600.0));
+    // Both attachments keep a full row: a thumbnail only replaces the leading icon, it never adds a
+    // button or a sheet.
+    for attachment in [&image, &pdf] {
+        assert!(probe::attachment_save_rect(&ctx, &attachment.id).is_some(), "{}: no Save button", attachment.filename);
+        assert!(probe::attachment_preview_rect(&ctx, &attachment.id).is_some(), "{}: no Anteprima button", attachment.filename);
+    }
+    let thumbnails = &app.reading.attachment_thumbnails;
+    assert!(thumbnails.textures.get(&image.id).is_some_and(|resolved| resolved.is_some()), "an image attachment must decode to a texture");
+    assert!(!thumbnails.textures.contains_key(&pdf.id), "a PDF must keep the paperclip and must not be decoded");
+    let texture = thumbnails.textures.get(&image.id).and_then(Option::as_ref).expect("the image texture");
+    let size = texture.size_vec2();
+    let edge = crate::app::reading_pane::THUMBNAIL_TEXTURE_EDGE as f32;
+    assert!(size.x <= edge && size.y <= edge, "the texture must be downscaled before it reaches the GPU: {size:?}");
+
+    // Opening another message drops the previous message's textures.
+    app.open_message(other_id);
+    settle_at(&ctx, &mut app, Vec2::new(980.0, 600.0));
+    assert!(app.reading.attachment_thumbnails.textures.is_empty(), "another message must drop the thumbnails");
+}
+
+#[test]
+fn a_corrupt_image_attachment_keeps_the_paperclip_without_decoding_again() {
+    let (mut app, message_id, attachment) = seeded_attachment_app("p6c-strip-corrupt", "rotto.png", Some(b"non e' un png"));
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    theme::apply(&ctx, false);
+    app.open_message(message_id);
+    settle_at(&ctx, &mut app, Vec2::new(980.0, 600.0));
+    assert!(
+        app.reading.attachment_thumbnails.textures.get(&attachment.id).is_some_and(|resolved| resolved.is_none()),
+        "the failed decode must be cached as the icon fallback"
+    );
+    assert_eq!(app.reading.attachment_thumbnails.attempts, 1);
+    settle_at(&ctx, &mut app, Vec2::new(980.0, 600.0));
+    assert_eq!(app.reading.attachment_thumbnails.attempts, 1, "a resolved failure must not be decoded again");
+}
+
+/// An app with one image and one PDF attachment on the same message, plus a second message so the
+/// test can check that the textures die with the open message.
+fn seeded_thumbnail_app(name: &str, bytes: &[u8]) -> (PostinoApp, String, String, Attachment, Attachment) {
+    let mut app = booted_app(name, Vec::new(), |store| {
+        seed_account_rows(store, "acc_thumbs", "thumbs@example.com", None);
+        let mut message = store_message("fld_acc_thumbs_inbox", "acc_thumbs", "msg_thumbs", "Due allegati");
+        message.summary.has_attachments = true;
+        store.upsert_message(&message).expect("message with attachments");
+        store
+            .replace_attachments(
+                "msg_thumbs",
+                &[
+                    StoreAttachment {
+                        id: "att_thumb_png".to_owned(),
+                        filename: "pixel.png".to_owned(),
+                        mime: "image/png".to_owned(),
+                        size: 0,
+                        blob_hash: None,
+                    },
+                    StoreAttachment {
+                        id: "att_thumb_pdf".to_owned(),
+                        filename: "report.pdf".to_owned(),
+                        mime: "application/pdf".to_owned(),
+                        size: 8,
+                        blob_hash: None,
+                    },
+                ],
+            )
+            .expect("attachment rows");
+        store.upsert_message(&store_message("fld_acc_thumbs_inbox", "acc_thumbs", "msg_thumbs_other", "Senza allegati")).expect("second message");
+    });
+    let message_id = "msg_thumbs".to_owned();
+    let attachments = app.engine.message(&message_id).expect("the seeded message").attachments;
+    let image = attachments.iter().find(|attachment| attachment.id == "att_thumb_png").cloned().expect("the image row");
+    let pdf = attachments.iter().find(|attachment| attachment.id == "att_thumb_pdf").cloned().expect("the PDF row");
+    app.engine.store_attachment_bytes(&message_id, &image.id, bytes).expect("the image blob");
+    (app, message_id, "msg_thumbs_other".to_owned(), image, pdf)
+}
+
+#[test]
 fn saving_an_attachment_writes_exact_blob_bytes() {
     let path = directory("save-exact").join("report.pdf");
     let _ = std::fs::remove_file(&path);
@@ -1577,4 +1669,48 @@ fn the_export_icon_opens_the_format_picker_instead_of_saving() {
 
     painted_with_export_picker(&ctx, &mut app, size, vec![key(Key::Escape, Modifiers::NONE)]);
     assert!(!app.reading.export_open, "Escape did not close the export picker");
+}
+
+#[test]
+fn the_source_sheet_renders_the_message_source_and_escape_closes_only_the_sheet() {
+    let size = Vec2::new(980.0, 600.0);
+    for dark in [false, true] {
+        let clock = screenshot_clock().expect("the frozen screenshot clock");
+        let mut app = PostinoApp::demo_at(true, clock);
+        app.seed_screenshot(ScreenshotState::Reading);
+        app.dark = dark;
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, dark);
+        settle_at(&ctx, &mut app, size);
+
+        let source_button = reading_header_actions(&ctx)
+            .into_iter()
+            .find(|(name, _)| *name == "source")
+            .map(|(_, rect)| rect)
+            .unwrap_or_else(|| panic!("the Sorgente button in the reading header (dark={dark})"));
+        click_at(&ctx, &mut app, source_button.center(), size);
+        let sheet = app.reading.source_sheet.as_ref().unwrap_or_else(|| panic!("the source sheet did not open (dark={dark})"));
+        assert!(!sheet.exact, "the demo message has no retained raw source (dark={dark})");
+        assert!(!sheet.truncated, "the demo message source is small (dark={dark})");
+        assert!(sheet.source.contains("From:"), "the engine source has no From header (dark={dark}): {}", sheet.source);
+        assert!(sheet.source.contains("Subject:"), "the engine source has no Subject header (dark={dark}): {}", sheet.source);
+
+        let runs = painted_runs(&ctx, &mut app, size);
+        painted_visible(&runs, "Sorgente messaggio");
+        painted_visible(&runs, "Ricostruito");
+        painted_visible(&runs, "From:");
+        painted_visible(&runs, "Subject:");
+        painted_visible(&runs, "Copia");
+        painted_visible(&runs, "Chiudi");
+        let content = ctx.content_rect();
+        for run in runs.iter().filter(|run| run.text == "Sorgente messaggio") {
+            assert!(content.contains_rect(run.rect), "dark={dark}: the source title leaves the window: {:?}", run.rect);
+        }
+
+        assert!(ctx.text_edit_focused(), "the source editor does not own the keyboard (dark={dark})");
+        frame_at(&ctx, &mut app, size, vec![key(Key::Escape, Modifiers::NONE)]);
+        assert!(app.reading.source_sheet.is_none(), "dark={dark}: Escape did not close the source sheet");
+        assert!(app.reading_open, "dark={dark}: Escape closed the reading pane under the source sheet");
+    }
 }

@@ -784,10 +784,7 @@ impl RulesPage {
         if let Some(action) = action {
             self.apply(action, engine);
         }
-        if close || ui.ctx().input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            return true;
-        }
-        false
+        close || ui.ctx().input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
     }
 
     fn dark(&self, ui: &Ui) -> bool {

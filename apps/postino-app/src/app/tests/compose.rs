@@ -964,18 +964,14 @@ fn saving_from_an_identity_keeps_the_chosen_sender() {
 fn the_composer_previews_the_compiled_html_and_escape_keeps_the_draft_open() {
     let (ctx, mut app) = ready_app();
     app.compose_new();
+    assert_eq!(app.composer.body_format, BodyFormat::Html, "every composed email starts as HTML multipart");
+    assert!(app.composer.body_format_explicit, "the default HTML format is explicit for the store");
     let size = Vec2::new(980.0, 600.0);
-    let runs = painted_runs(&ctx, &mut app, size);
-    assert!(probe::composer_preview_button_rect(&ctx).is_none(), "plain text has no HTML preview to offer");
-    let toggle = runs.iter().find(|run| run.text == "Testo").expect("the body format toggle is painted");
-    click_at(&ctx, &mut app, toggle.rect.center(), size);
-    assert_eq!(app.composer.body_format, BodyFormat::Html, "the toggle must really switch to HTML");
+    let _runs = painted_runs(&ctx, &mut app, size);
     app.composer.body = "**Ciao** Ada,\n\n| Voce | Importo |\n| --- | ---: |\n| Progetto | 120 |\n".to_owned();
-    let runs = painted_runs(&ctx, &mut app, size);
-    painted_visible(&runs, "HTML");
-    let eye = probe::composer_preview_button_rect(&ctx).expect("HTML mode offers the preview");
+    let eye = probe::composer_preview_button_rect(&ctx).expect("the preview button is always visible");
     click_at(&ctx, &mut app, eye.center(), size);
-    assert!(app.composer_preview, "the eye button opens the preview");
+    assert!(app.composer.preview, "the eye button opens the preview");
     let runs = painted_runs(&ctx, &mut app, size);
     painted_visible(&runs, "Anteprima HTML");
     painted_visible(&runs, "Email-safe");
@@ -998,7 +994,7 @@ fn the_composer_previews_the_compiled_html_and_escape_keeps_the_draft_open() {
         size,
         vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }],
     );
-    assert!(!app.composer_preview, "Escape closes only the preview sheet");
+    assert!(!app.composer.preview, "Escape closes only the preview sheet");
     assert!(app.composer.open, "the draft remains open with its text");
     assert_eq!(app.composer.body, "**Ciao** Ada,\n\n| Voce | Importo |\n| --- | ---: |\n| Progetto | 120 |\n");
 }
@@ -1030,6 +1026,50 @@ fn the_composer_offers_local_templates_and_never_discards_an_existing_body() {
     assert_eq!(app.composer.body, "Testo già scritto\n\nCiao,\n\nil preventivo è in allegato.");
     app.insert_template("tpl_missing");
     assert_eq!(app.composer.body, "Testo già scritto\n\nCiao,\n\nil preventivo è in allegato.");
+}
+
+#[test]
+fn the_deliverability_banner_warns_only_when_the_draft_has_something_to_say() {
+    let (ctx, mut app) = ready_app();
+    app.compose_new();
+    let size = Vec2::new(980.0, 600.0);
+    app.composer.to = "Ada <ada@example.com>".to_owned();
+    app.composer.subject = "Aggiornamento progetto".to_owned();
+    app.composer.body = "Ciao Ada, ti mando l'aggiornamento del progetto.".to_owned();
+    let runs = painted_runs(&ctx, &mut app, size);
+    assert!(
+        !runs.iter().any(|run| run.text.contains("Oggetto vuoto") || run.text.contains("filtri antispam")),
+        "a clean email must not show deliverability warnings"
+    );
+
+    app.composer.subject = "PROGETTO URGENTE".to_owned();
+    let runs = painted_runs(&ctx, &mut app, size);
+    assert!(runs.iter().any(|run| run.text.contains("Oggetto tutto in maiuscolo")), "an ALL CAPS subject must show the deliverability warning");
+
+    app.composer.subject = "Aggiornamento progetto".to_owned();
+    app.composer.body = "Ciao Ada, guarda qui: https://bit.ly/offerta".to_owned();
+    let runs = painted_runs(&ctx, &mut app, size);
+    assert!(runs.iter().any(|run| run.text.contains("Link accorciato rilevato")), "a shortened link must show the deliverability warning");
+}
+
+#[test]
+fn the_spacious_composer_renders_cleanly_at_980_light_and_dark() {
+    let (ctx, mut app) = ready_app();
+    app.compose_new();
+    app.composer.to = "Ada <ada@example.com>".to_owned();
+    app.composer.subject = "Aggiornamento progetto".to_owned();
+    app.composer.body = "Ciao Ada,\n\n**ecco** il punto della settimana.".to_owned();
+    let size = Vec2::new(980.0, 600.0);
+    for dark in [false, true] {
+        app.dark = dark;
+        theme::apply(&ctx, dark);
+        let runs = painted_runs(&ctx, &mut app, size);
+        painted_visible(&runs, "Allega");
+        painted_visible(&runs, "Invia");
+        assert!(probe::composer_preview_button_rect(&ctx).is_some(), "the preview button stays visible in both themes");
+        let card = probe::composer_card_rect(&ctx).expect("the composer card is probe-able");
+        assert!(ctx.content_rect().contains_rect(card), "the composer stays inside the 980x600 shell in both themes");
+    }
 }
 
 #[test]

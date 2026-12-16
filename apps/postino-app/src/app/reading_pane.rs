@@ -22,6 +22,8 @@ pub(super) struct ReadingUi {
     pub(super) attachment_save_ids: BTreeMap<String, Id>,
     /// A bounded, display-only attachment preview. The bytes are dropped when the sheet closes.
     pub(super) attachment_preview: Option<AttachmentPreviewState>,
+    /// The open message's attachment thumbnails: scaled textures only, keyed by attachment id.
+    pub(super) attachment_thumbnails: AttachmentThumbnails,
     /// One-entry cache for the parsed invite of the open message.
     pub(super) invite_cache: Option<(String, Option<CalendarInviteView>)>,
     /// The PGP verdict and any display-only decrypted body for the open message.
@@ -34,6 +36,18 @@ pub(super) struct ReadingUi {
     pub(super) show_unsubscribe: bool,
     /// The export format picker is open. The .eml path still goes through `export_selected_eml`.
     pub(super) export_open: bool,
+    /// The RFC 5322 source sheet. Closing the pane or switching message drops it.
+    pub(super) source_sheet: Option<SourceSheet>,
+}
+
+/// One message source returned by `message_source` for the reading pane's viewer.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(super) struct SourceSheet {
+    pub(super) id: String,
+    pub(super) exact: bool,
+    pub(super) truncated: bool,
+    pub(super) bytes: usize,
+    pub(super) source: String,
 }
 
 /// The bottom band of the reading body that egui paints the floating scroll bars over. The content
@@ -56,6 +70,11 @@ impl PostinoApp {
     /// [`READING_PANE_MIN_WIDTH`], where a side pane cannot keep a usable list.
     pub(super) fn reading_pane(&mut self, ui: &mut Ui, full: bool) {
         if !self.reading_open {
+            // No message is open, so no attachment thumbnail has a surface to belong to.
+            self.reading.attachment_thumbnails = AttachmentThumbnails::default();
+            if self.reading.source_sheet.take().is_some() {
+                ui.ctx().memory_mut(|memory| memory.stop_text_input());
+            }
             return;
         }
         let t = theme::tokens(self.dark);
@@ -126,6 +145,9 @@ impl PostinoApp {
                 }
             }
         }
+        if self.reading_open {
+            self.source_sheet_dialog(ui);
+        }
     }
 
     /// The pinned attachment strip. It sits below the body scroll and above the status bar so the
@@ -158,11 +180,33 @@ impl PostinoApp {
                         let mut save_clicked = false;
                         let mut preview_clicked = false;
                         let display_name = reading::safe_filename(&attachment.filename);
+                        // A thumbnail is resolved once per attachment and cached: a failed decode
+                        // keeps the paperclip without being retried on the next frame. A row
+                        // scrolled out of the strip keeps the icon and does not decode at all.
+                        let row_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), THUMBNAIL_EDGE));
+                        let thumbnail = if ui.is_rect_visible(row_rect) { self.attachment_thumbnail(ui.ctx(), attachment) } else { None };
                         Frame::new().fill(t.panel_alt).corner_radius(radius::CONTROL).inner_margin(Margin::symmetric(inset::LG, inset::MD)).show(
                             ui,
                             |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(icons::icon(icons::PAPERCLIP, 16.0, t.text_muted));
+                                    if let Some(texture) = thumbnail.as_ref() {
+                                        // The image is the control: the click opens the same preview
+                                        // sheet as the Anteprima button below, which stays for the
+                                        // keyboard path.
+                                        let response = ui
+                                            .add(
+                                                egui::Image::new((texture.id(), texture.size_vec2()))
+                                                    .fit_to_exact_size(thumbnail_fit_size(texture.size_vec2()))
+                                                    .corner_radius(radius::CONTROL)
+                                                    .sense(Sense::click()),
+                                            )
+                                            .on_hover_text("Apri l'anteprima");
+                                        if response.clicked() {
+                                            preview_clicked = true;
+                                        }
+                                    } else {
+                                        ui.label(icons::icon(icons::PAPERCLIP, 16.0, t.text_muted));
+                                    }
                                     ui.add_space(space::SM);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -611,6 +655,16 @@ impl PostinoApp {
             self.close_reading();
             return;
         };
+        if self.reading.source_sheet.as_ref().is_some_and(|sheet| sheet.id != message.summary.id) {
+            self.reading.source_sheet = None;
+            ui.ctx().memory_mut(|memory| memory.stop_text_input());
+        }
+        // The thumbnails belong to the open message: a different message starts with an empty
+        // cache, so the previous textures are dropped with the reading surface even when the new
+        // message has no attachments at all.
+        if self.reading.attachment_thumbnails.message_id != message.summary.id {
+            self.reading.attachment_thumbnails = AttachmentThumbnails { message_id: message.summary.id.clone(), ..AttachmentThumbnails::default() };
+        }
         self.sync_pgp_reading(&message);
         self.sync_unsubscribe(&message);
         let invite = self.reading_invite(&message);
@@ -665,7 +719,7 @@ impl PostinoApp {
                 let mut show_export = !is_draft && can_export;
                 let mut show_unsubscribe = !is_draft && has_unsubscribe;
                 let strip = |export: bool, unsubscribe: bool| {
-                    let base = if is_draft { 1 } else { 3 + usize::from(export) + usize::from(unsubscribe) };
+                    let base = if is_draft { 1 } else { 4 + usize::from(export) + usize::from(unsubscribe) };
                     header_icon_strip_width(ui, base + 2, space::SM + space::XS)
                 };
                 let compact = !full && available < leading + labelled_pair + spacing + strip(show_export, show_unsubscribe) + space::MD;
@@ -778,6 +832,13 @@ impl PostinoApp {
                     if forward.clicked() {
                         action = Some(ReadingAction::Forward);
                     }
+                    let source = IconButton::new(icons::TEMPLATE, "Sorgente").show(ui).on_hover_text("Mostra sorgente RFC 5322 del messaggio");
+                    note_header_action(ui, "source", source.rect);
+                    if source.clicked() {
+                        action = Some(ReadingAction::Source);
+                    }
+                    #[cfg(test)]
+                    probe::action(ui, "source");
                     if show_export {
                         let export =
                             IconButton::new(command_icon("export_eml", icons::DOWNLOAD), command_label("export_eml", "Esporta .eml")).show(ui);
@@ -1052,6 +1113,10 @@ impl PostinoApp {
                 self.reply_to(&id, ComposeMode::ReplyAll);
             }
             Some(ReadingAction::ExportEml) => self.reading.export_open = true,
+            Some(ReadingAction::Source) => {
+                let id = message.summary.id.clone();
+                self.open_source_sheet(&id);
+            }
             Some(ReadingAction::Forward) => {
                 let id = message.summary.id.clone();
                 self.reply_to(&id, ComposeMode::Forward);
@@ -1208,6 +1273,43 @@ impl PostinoApp {
         } else {
             self.choose_attachment_path(pending);
         }
+    }
+
+    /// The thumbnail texture for one attachment row, or `None` to keep the paperclip icon. The
+    /// bytes come from the same `attachment_get` operation the preview uses; the decode runs only
+    /// for an image under [`MAX_THUMBNAIL_BYTES`], only while the row is actually drawn, and at
+    /// most [`MAX_THUMBNAILS_PER_MESSAGE`] times per message. The result, including a failure, is
+    /// cached for the open message so scrolling the strip never repeats the work.
+    fn attachment_thumbnail(&mut self, ctx: &egui::Context, attachment: &Attachment) -> Option<egui::TextureHandle> {
+        if self.demo || !thumbnail_mime(&attachment.mime) || attachment.size > MAX_THUMBNAIL_BYTES {
+            return None;
+        }
+        if let Some(resolved) = self.reading.attachment_thumbnails.textures.get(&attachment.id) {
+            return resolved.clone();
+        }
+        if self.reading.attachment_thumbnails.attempts >= MAX_THUMBNAILS_PER_MESSAGE {
+            return None;
+        }
+        self.reading.attachment_thumbnails.attempts += 1;
+        let texture = self.decode_attachment_thumbnail(ctx, attachment);
+        self.reading.attachment_thumbnails.textures.insert(attachment.id.clone(), texture.clone());
+        texture
+    }
+
+    /// Read and downscale one image attachment. Any failure (missing blob, size mismatch, corrupt
+    /// or unsupported format, over the cap) is an icon fallback: the strip never reports it and
+    /// never panics.
+    fn decode_attachment_thumbnail(&mut self, ctx: &egui::Context, attachment: &Attachment) -> Option<egui::TextureHandle> {
+        let value = self.op("attachment_get", json!({ "id": attachment.id })).ok()?;
+        let result: AttachmentGet = serde_json::from_value(value).ok()?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(result.data_base64.as_bytes()).ok()?;
+        // The metadata was trusted before the read to skip large attachments; the real length is
+        // checked again so a lying size can never push the decode past the cap.
+        if bytes.len() as u64 != result.attachment.size || bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
+            return None;
+        }
+        let color = thumbnail_image(&bytes).ok()?;
+        Some(ctx.load_texture(format!("attachment-thumbnail-{}", attachment.id), color, egui::TextureOptions::LINEAR))
     }
 
     /// Open the bounded, display-only preview for one attachment. The operation is the same
@@ -1510,6 +1612,99 @@ impl PostinoApp {
             self.reading.export_open = false;
         }
     }
+
+    /// Ask the engine for the open message's RFC 5322 source and open its viewer. Only the
+    /// message id is sent; the engine does the cap and reconstruction.
+    fn open_source_sheet(&mut self, id: &str) {
+        match self.op("message_source", json!({ "id": id })) {
+            Ok(value) => match serde_json::from_value::<SourceSheet>(value) {
+                Ok(sheet) if sheet.id == id => {
+                    self.reading.source_sheet = Some(sheet);
+                }
+                Ok(_) => self.push_info_toast("La risposta del sorgente non corrisponde al messaggio aperto.", ToastKind::Error),
+                Err(_) => self.push_info_toast("La risposta del sorgente non è leggibile.", ToastKind::Error),
+            },
+            Err(_) => self.push_info_toast("Il sorgente del messaggio non è disponibile.", ToastKind::Error),
+        }
+    }
+
+    /// The read-only RFC 5322 source sheet. The text lives in a temporary clone so selection and
+    /// copying never edit the retained result. Its focused text edit also keeps the shell's
+    /// shortcut pass from treating Escape as a reading-pane close: the modal consumes it below.
+    pub(super) fn source_sheet_dialog(&mut self, ui: &mut Ui) {
+        let Some(sheet) = self.reading.source_sheet.clone() else {
+            return;
+        };
+        let t = theme::tokens(self.dark);
+        let editor_id = Id::new("postino-source-sheet-text");
+        let mut close = false;
+        let mut copy = false;
+        let response = egui::Modal::new(Id::new("postino-source-sheet"))
+            .backdrop_color(theme::scrim(self.dark))
+            .frame(Frame::new().fill(t.panel).stroke(Stroke::new(1.0, t.border)).corner_radius(radius::WINDOW).inner_margin(Margin::same(inset::XL)))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(680.0_f32.min((ui.ctx().content_rect().width() - 40.0).max(280.0)));
+                ui.horizontal(|ui| {
+                    ui.label(typography::strong(Role::Emphasis, "Sorgente messaggio", t.text));
+                    ui.add_space(space::SM);
+                    if sheet.exact {
+                        Badge::new("Originale RFC 5322").kind(BadgeKind::Accent).show(ui);
+                    } else {
+                        Badge::new("Ricostruito").kind(BadgeKind::Neutral).show(ui);
+                    }
+                    ui.add_space(space::SM);
+                    ui.label(typography::mono(format_size(sheet.bytes as u64), 11.0, t.text_faint));
+                });
+                if sheet.truncated {
+                    ui.add_space(space::XS);
+                    ui.label(typography::text(Role::Caption, "Troncato a 512 KB: il messaggio è più grande della vista.", t.danger));
+                }
+                ui.add_space(space::SM);
+                let mut text = sheet.source.clone();
+                ScrollArea::both().id_salt(("postino-source-sheet-scroll", sheet.id.as_str())).max_height(360.0).auto_shrink([false, false]).show(
+                    ui,
+                    |ui| {
+                        let _ = TextEdit::multiline(&mut text)
+                            .id(editor_id)
+                            .code_editor()
+                            .event_filter(egui::EventFilter {
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                tab: false,
+                                // Keep focus alive through the pass so the shell's shortcut
+                                // map sees a focused field and leaves Escape to the sheet.
+                                escape: true,
+                            })
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(18)
+                            .show(ui);
+                        // The editor owns Escape while the sheet is open: `handle_shortcuts`
+                        // checks `text_edit_focused` before closing the reading pane under it.
+                        // On the Escape frame itself, let the modal close and clear focus.
+                        if !ui.input(|input| input.key_pressed(Key::Escape)) {
+                            ui.memory_mut(|memory| {
+                                if !memory.has_focus(editor_id) {
+                                    memory.request_focus(editor_id);
+                                }
+                            });
+                        }
+                    },
+                );
+                ui.add_space(space::LG);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close = Button::ghost("Chiudi").show(ui).clicked();
+                    copy = Button::new("Copia").icon(icons::COPY).show(ui).clicked();
+                });
+            });
+        let should_close = response.should_close();
+        if copy {
+            ui.ctx().copy_text(sheet.source);
+            self.push_info_toast("Sorgente copiato", ToastKind::Success);
+        } else if close || should_close {
+            self.reading.source_sheet = None;
+            ui.ctx().memory_mut(|memory| memory.stop_text_input());
+        }
+    }
 }
 
 /// The reading body keeps the thin bar geometry and handle, but drops the bar lane's background:
@@ -1572,6 +1767,7 @@ enum ReadingAction {
     ReplyAll,
     Forward,
     ExportEml,
+    Source,
     EditDraft,
     Star,
     Read,
@@ -1634,6 +1830,18 @@ pub(super) struct AttachmentPreviewState {
     pub(super) texture: Option<egui::TextureHandle>,
     pub(super) error: Option<String>,
     truncated: bool,
+}
+
+/// The thumbnails of the open message. They belong to the reading surface: the map holds scaled
+/// textures only, keyed by attachment id, and the whole map is replaced when another message opens.
+/// A `None` value records an attempted decode that failed, so a corrupt image keeps the paperclip
+/// without being decoded again on the next frame.
+#[derive(Default)]
+pub(super) struct AttachmentThumbnails {
+    pub(super) message_id: String,
+    pub(super) textures: BTreeMap<String, Option<egui::TextureHandle>>,
+    /// Decodes attempted for this message, capped by [`MAX_THUMBNAILS_PER_MESSAGE`].
+    pub(super) attempts: usize,
 }
 
 pub(super) struct PendingAttachment {
@@ -1851,9 +2059,11 @@ fn reading_invite_card(ui: &mut Ui, invite: &CalendarInviteView, t: &Tokens) -> 
     command
 }
 
-/// The height reserved for the pinned attachment strip. Four rows scroll inside the 200 px cap.
+/// The height reserved for the pinned attachment strip. A row with a thumbnail is the 40 pt image
+/// plus the frame's 8 pt vertical inset and the 6 pt gap below it; four rows scroll inside the cap.
 fn reading_attachment_strip_height(rows: usize) -> f32 {
-    (28.0 + rows as f32 * 52.0 + 2.0 * f32::from(inset::SM)).min(200.0)
+    let row = THUMBNAIL_EDGE + 2.0 * f32::from(inset::MD) + space::SM;
+    (28.0 + rows as f32 * row + 2.0 * f32::from(inset::SM)).min(200.0)
 }
 
 /// Fade the last pixels of a scrollable reading body into the panel. A scroll area clips at an
@@ -1879,6 +2089,49 @@ fn bottom_fade(ui: &Ui, rect: Rect, panel: Color32) {
 pub(super) const MAX_PREVIEW_TEXT: usize = 64 * 1024;
 const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 2048;
 const MAX_PREVIEW_IMAGE_ALLOC: u64 = 32 * 1024 * 1024;
+
+/// A strip thumbnail is a control, not a viewer. Two MiB is enough for a phone photo's preview and
+/// small enough that the one synchronous decode stays bounded; a larger image keeps the paperclip.
+const MAX_THUMBNAIL_BYTES: u64 = 2 * 1024 * 1024;
+/// The strip decodes at most this many images per message. The rest keep the paperclip and still
+/// open the preview sheet, so a message with dozens of images cannot spend the frame on them.
+pub(super) const MAX_THUMBNAILS_PER_MESSAGE: usize = 8;
+/// The square the strip reserves for a thumbnail, matching the other control heights.
+const THUMBNAIL_EDGE: f32 = 40.0;
+/// The pixel edge of the texture: the 40 pt control at 2× scaling. The decode is reduced to this
+/// before it becomes a texture, so the full image never stays in memory.
+pub(super) const THUMBNAIL_TEXTURE_EDGE: u32 = 80;
+
+/// Only an `image/*` attachment earns a thumbnail; the mime is sender-controlled, so the decode
+/// still has to fail safely.
+fn thumbnail_mime(mime: &str) -> bool {
+    mime.to_ascii_lowercase().starts_with("image/")
+}
+
+/// The painted size of a thumbnail: the texture keeps its aspect ratio inside the 40 pt control
+/// square instead of being stretched.
+fn thumbnail_fit_size(size: Vec2) -> Vec2 {
+    let largest = size.x.max(size.y);
+    if !largest.is_finite() || largest <= 0.0 {
+        return Vec2::splat(THUMBNAIL_EDGE);
+    }
+    size * (THUMBNAIL_EDGE / largest)
+}
+
+/// Decode one image attachment with the preview's bounds, then box-filter it down to the texture
+/// edge. Any failure is a fallback to the icon and never a panic.
+fn thumbnail_image(bytes: &[u8]) -> Result<egui::ColorImage, ()> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|_| ())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PREVIEW_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_PREVIEW_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_PREVIEW_IMAGE_ALLOC);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| ())?;
+    let scaled = image::imageops::thumbnail(&image.to_rgba8(), THUMBNAIL_TEXTURE_EDGE, THUMBNAIL_TEXTURE_EDGE);
+    let (width, height) = scaled.dimensions();
+    Ok(egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], scaled.as_raw()))
+}
 
 /// Text previews are bounded before decoding and control characters are replaced so a hostile
 /// attachment cannot reorder the interface with bidi controls.

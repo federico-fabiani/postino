@@ -49,8 +49,8 @@ impl PostinoApp {
         state.focus = Some(state.first_empty_focus());
         self.composer = state;
         self.pgp_prompt = None;
-        self.composer_preview = false;
-        self.composer_focus_pending = true;
+        self.composer.preview = false;
+        self.composer.focus_pending = true;
         self.show_palette = false;
         self.show_shortcuts = false;
         self.show_about = false;
@@ -380,8 +380,7 @@ impl PostinoApp {
                 Ok(queued) => {
                     let row = queued.queued.outbox;
                     let until = queued.queued.undo_until;
-                    self.composer_preview = false;
-                    self.composer = ComposerState::closed();
+                    self.composer.close();
                     self.status = "Messaggio in coda: puoi annullarlo entro pochi secondi".to_owned();
                     self.pending_send = Some(row.send_at);
                     let seconds = until.map_or(5, |at| ((at - self.now_utc.timestamp_millis()).max(0) as f64 / 1000.0).ceil() as u64);
@@ -403,6 +402,57 @@ impl PostinoApp {
                     prompt.error = Some("La passphrase non apre la chiave. Riprova.".to_owned());
                     self.pgp_prompt = Some(prompt);
                 }
+            }
+        }
+    }
+
+    /// Save the draft and queue it for delivery at `send_at`. The scheduled row lives in the outbox;
+    /// the user can still cancel it from there until the due instant.
+    pub(super) fn schedule_composer(&mut self, send_at: DateTime<Utc>) {
+        if !self.composer.open {
+            return;
+        }
+        if !self.send_allowed_for_active_account() {
+            let reason = if self.demo { DEMO_SEND_REASON } else { NO_SMTP_SEND_REASON };
+            self.composer.notice = Some(reason.to_owned());
+            self.status = reason.to_owned();
+            return;
+        }
+        if !self.pgp_keys_loaded && !self.demo {
+            self.refresh_pgp_keys();
+        }
+        if !self.save_composer(true) {
+            return;
+        }
+        if let Some(failure) = self.composer.attachment_failure.clone() {
+            self.composer.mark_failed(failure, self.now);
+            return;
+        }
+        let Some(id) = self.composer.draft_id.clone() else {
+            self.composer.mark_failed("Aggiungi almeno un destinatario prima di programmare l'invio", self.now);
+            return;
+        };
+        let sign = self.composer.pgp_sign.clone();
+        let encrypt = self.composer.pgp_encrypt.clone();
+        let mut args = json!({ "draft": id, "send_at": send_at.to_rfc3339() });
+        if let Some(pgp) = pgp_send_request(sign.as_deref(), &encrypt, None) {
+            args["pgp"] = pgp;
+        }
+        match self.op("send_schedule", args) {
+            Ok(value) => match serde_json::from_value::<SendQueued>(value) {
+                Ok(_queued) => {
+                    self.composer.close();
+                    let local = send_at.with_timezone(&Local);
+                    let label = local.format("%d/%m/%Y alle %H:%M").to_string();
+                    self.status = format!("Invio programmato per {label}");
+                    self.push_info_toast(format!("Invio programmato per {label}"), ToastKind::Success);
+                    self.refresh_outbox();
+                }
+                Err(_) => self.composer.mark_failed("Non è stato possibile leggere la coda di invio.", self.now),
+            },
+            Err(error) => {
+                let message = send_error_message(&error.to_string(), self.demo);
+                self.composer.mark_failed(message, self.now);
             }
         }
     }
@@ -546,8 +596,7 @@ impl PostinoApp {
             return;
         }
         self.pgp_prompt = None;
-        self.composer_preview = false;
-        self.composer = ComposerState::closed();
+        self.composer.close();
     }
 
     pub(super) fn discard_composer(&mut self) {
@@ -565,9 +614,8 @@ impl PostinoApp {
             };
             match self.op("message_move", json!({ "id": id, "folder": trash })) {
                 Ok(_) => {
-                    self.composer = ComposerState::closed();
+                    self.composer.close();
                     self.pgp_prompt = None;
-                    self.composer_preview = false;
                     self.status = "Bozza spostata nel cestino".to_owned();
                     self.push_toast("Bozza scartata", UndoAction::Move(vec![(id, previous)]));
                 }
@@ -575,8 +623,7 @@ impl PostinoApp {
             }
             return;
         }
-        self.composer = ComposerState::closed();
-        self.composer_preview = false;
+        self.composer.close();
         self.status = "Bozza scartata".to_owned();
     }
 
@@ -597,12 +644,33 @@ impl PostinoApp {
         }
     }
 
+    /// Pick one or more images for the body. Images are attached and referenced with `cid:`;
+    /// anything else picked from this button still attaches as a regular file.
+    pub(super) fn pick_composer_inline_image(&mut self) {
+        if !self.composer.open {
+            return;
+        }
+        if self.demo || self.store.is_none() {
+            self.push_info_toast("La modalità demo non allega file: serve un account su un archivio locale cifrato.", ToastKind::Error);
+            return;
+        }
+        match self.file_picker.choose_files() {
+            Ok(paths) if paths.is_empty() => {}
+            Ok(paths) => self.attach_composer_files_inner(paths, true),
+            Err(_) => self.push_info_toast("Non è stato possibile aprire la scelta dei file.", ToastKind::Error),
+        }
+    }
+
     /// Read, bound and attach a batch of files through the same engine path the CLI and MCP use.
     ///
     /// Every file is checked by metadata and then by the number of bytes actually read, so a file
     /// that grows between the two checks is refused before decoding. Failures are collected into one
     /// toast; the draft keeps the attachments that did succeed.
-    pub(super) fn attach_composer_files(&mut self, mut paths: Vec<PathBuf>) {
+    pub(super) fn attach_composer_files(&mut self, paths: Vec<PathBuf>) {
+        self.attach_composer_files_inner(paths, false);
+    }
+
+    fn attach_composer_files_inner(&mut self, mut paths: Vec<PathBuf>, inline_images: bool) {
         if !self.composer.open || paths.is_empty() {
             return;
         }
@@ -636,29 +704,65 @@ impl PostinoApp {
         };
         let mut failures = Vec::new();
         let mut added = 0usize;
+        let mut inserted_inline = 0usize;
+        let mut non_images = Vec::new();
         for path in paths {
             let filename = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             match read_attachment_file(&path) {
-                Ok(bytes) => match self.add_draft_attachment(&draft_id, &filename, None, &bytes) {
-                    Ok(draft) => {
-                        self.composer.attachments = draft.attachments;
-                        added = added.saturating_add(1);
+                Ok(bytes) => {
+                    let before: Vec<String> = self.composer.attachments.iter().map(|attachment| attachment.id.clone()).collect();
+                    match self.add_draft_attachment(&draft_id, &filename, None, &bytes) {
+                        Ok(draft) => {
+                            let new_attachment =
+                                draft.attachments.iter().rev().find(|attachment| !before.iter().any(|id| id == &attachment.id)).cloned();
+                            self.composer.attachments = draft.attachments;
+                            added = added.saturating_add(1);
+                            if inline_images {
+                                match new_attachment {
+                                    Some(attachment) if attachment.mime.starts_with("image/") => {
+                                        self.composer.body.push_str(&format!("\n![{}](cid:{})", attachment.filename, attachment.id));
+                                        self.composer.dirty = true;
+                                        self.composer.last_edit = self.now;
+                                        inserted_inline = inserted_inline.saturating_add(1);
+                                    }
+                                    Some(_) => non_images.push(filename),
+                                    None => non_images.push(filename),
+                                }
+                            }
+                        }
+                        Err(error) => failures.push(format!("{filename}: {error}")),
                     }
-                    Err(error) => failures.push(format!("{filename}: {error}")),
-                },
+                }
                 Err(error) => failures.push(format!("{filename}: {error}")),
             }
         }
         if added > 0 {
-            if was_dirty {
+            if was_dirty || inserted_inline > 0 {
                 // The attachment operation persisted the old body snapshot; the text the person just
-                // typed is still unsaved. Keep the composer dirty so Send/Close/autosave save it.
+                // typed (or the inline reference just inserted) is still unsaved. Keep the composer
+                // dirty so Send/Close/autosave save it.
                 self.composer.dirty = true;
                 self.composer.last_edit = self.now;
             } else {
                 self.composer.mark_saved(format_time(self.now_utc));
             }
-            self.status = if added == 1 { "Allegato aggiunto".to_owned() } else { format!("{added} allegati aggiunti") };
+            if inserted_inline > 0 {
+                self.composer.touch(self.now);
+            }
+            self.status = if inserted_inline > 0 {
+                if inserted_inline == 1 {
+                    "Immagine inserita nel messaggio".to_owned()
+                } else {
+                    format!("{inserted_inline} immagini inserite nel messaggio")
+                }
+            } else if added == 1 {
+                "Allegato aggiunto".to_owned()
+            } else {
+                format!("{added} allegati aggiunti")
+            };
+        }
+        for filename in non_images {
+            self.push_info_toast(format!("{filename} non è un'immagine: allegato come file normale."), ToastKind::Info);
         }
         if !failures.is_empty() {
             let first = failures.first().cloned().unwrap_or_default();
@@ -748,7 +852,7 @@ impl PostinoApp {
     /// Show the exact HTML part the engine will compile from the current source. Nothing is sent,
     /// stored or fetched: the preview is a local render of the email-safe compiler output.
     pub(super) fn composer_preview_modal(&mut self, ui: &mut Ui) {
-        if !self.composer_preview || !self.composer.open {
+        if !self.composer.preview || !self.composer.open {
             return;
         }
         let source = self.composer.body.clone();
@@ -806,7 +910,7 @@ impl PostinoApp {
             self.request_link_open(&link);
         }
         if close || response.should_close() {
-            self.composer_preview = false;
+            self.composer.preview = false;
         }
     }
 
@@ -1160,15 +1264,16 @@ impl PostinoApp {
         self.refresh_templates();
         self.refresh_identities();
         let Some(account) = self.account().cloned() else {
-            self.composer_preview = false;
-            self.composer = ComposerState::closed();
+            self.composer.close();
             return;
         };
         let t = theme::tokens(self.dark);
         let window = ui.ctx().content_rect();
         let body_area = Rect::from_min_max(window.min, pos2(window.max.x, (window.max.y - ui_size::STATUS).max(window.min.y)));
-        let (card, _sheet) = composer_card_rect(window, body_area);
-        let margin = Vec2::new(f32::from(inset::XL), f32::from(inset::LG));
+        let (card, _sheet) = composer_card_rect(window, body_area, self.composer.expanded);
+        // The frame border is one pixel wide outside its inner margin. Account for it so the
+        // painted card matches `card` exactly instead of growing a few points to the right.
+        let margin = Vec2::new(f32::from(inset::XL) + 1.0, f32::from(inset::LG) + 1.0);
         let inner = Rect::from_min_size(card.min + margin, (card.size() - margin * 2.0).max(Vec2::ZERO));
         #[cfg(test)]
         probe::composer_card(ui, card);
@@ -1176,6 +1281,12 @@ impl PostinoApp {
             .fill(t.panel)
             .stroke(Stroke::new(1.0, t.border))
             .corner_radius(radius::WINDOW)
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(if self.dark { 96 } else { 44 }),
+            })
             .inner_margin(Margin::symmetric(inset::XL, inset::LG));
         // A modal layer, not a window: the scrim dims the shell for the whole content area, the
         // backdrop swallows every click and no title bar can be dragged over the toolbar.
@@ -1206,6 +1317,7 @@ impl PostinoApp {
                     .templates(&self.templates)
                     .identities(&self.identities)
                     .correspondents(&mut fetch)
+                    .now_utc(self.now_utc)
                     .show(ui)
             })
             .inner
@@ -1230,13 +1342,18 @@ impl PostinoApp {
         if action.pick_files {
             self.pick_composer_files();
         }
+        if action.attach_inline_image {
+            self.pick_composer_inline_image();
+        }
         if !action.dropped_files.is_empty() {
             self.attach_composer_files(action.dropped_files);
         }
         if action.preview {
-            self.composer_preview = true;
+            self.composer.preview = true;
         }
-        if action.send {
+        if let Some(at) = action.schedule_at {
+            self.schedule_composer(at);
+        } else if action.send {
             self.send_composer();
         } else if action.save {
             let _ = self.save_composer(true);
@@ -1412,20 +1529,23 @@ pub(super) fn send_error_message(raw: &str, demo: bool) -> String {
     "Non è stato possibile mettere il messaggio in coda. Riprova.".to_owned()
 }
 
-/// The composer surface rectangle. A window of at least 1000×700 gets a centred card capped to the
-/// content height and never touching the status bar; anything smaller gets a sheet with LG margins
-/// over the body area so its controls stay reachable at 980×600.
-fn composer_card_rect(window: Rect, body: Rect) -> (Rect, bool) {
-    let card = window.width() >= COMPOSER_CARD_MIN_WIDTH && window.height() >= COMPOSER_CARD_MIN_HEIGHT;
-    if !card {
-        return (body.shrink(space::LG), true);
+/// The composer card stays strictly inside the vertical band between the title bar and the status
+/// bar. It is a centred 800 pt card when room allows, or the full safe area with 12 pt margins
+/// when expanded. The width shrinks rather than ever crossing the window edge.
+fn composer_card_rect(window: Rect, body: Rect, expanded: bool) -> (Rect, bool) {
+    let _ = (COMPOSER_CARD_MIN_WIDTH, COMPOSER_CARD_MIN_HEIGHT);
+    let safe_top = body.min.y.max(window.min.y + ui_size::TITLE_BAR + space::LG);
+    let safe_bottom = body.max.y.min(window.max.y - ui_size::STATUS - space::LG).max(safe_top);
+    let band_height = (safe_bottom - safe_top).max(0.0);
+    if expanded {
+        let safe =
+            Rect::from_min_max(pos2(body.min.x + space::LG, safe_top), pos2((body.max.x - space::LG).max(body.min.x + space::LG), safe_bottom));
+        return (safe, true);
     }
-    let margin = Vec2::new(space::XXL, space::XL);
-    let size = Vec2::new(
-        ui_size::COMPOSER_CARD_WIDTH.min((body.width() - 2.0 * margin.x).max(0.0)),
-        ui_size::COMPOSER_HEIGHT.min((body.height() - 2.0 * margin.y).max(0.0)),
-    );
-    (Rect::from_center_size(body.center(), size), false)
+    let width = ui_size::COMPOSER_CARD_WIDTH.min((body.width() - space::HUGE).max(0.0));
+    let height = ui_size::COMPOSER_HEIGHT.min(band_height);
+    let center = pos2(body.center().x, safe_top + band_height * 0.5);
+    (Rect::from_center_size(center, Vec2::new(width, height)), false)
 }
 
 /// Read one attachment with the P8 cap enforced before and during the read. The error never includes
