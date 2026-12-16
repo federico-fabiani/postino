@@ -26,6 +26,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "html_blocks"
+path = "fuzz_targets/html_blocks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pgp_mime_detect"
 path = "fuzz_targets/pgp_mime_detect.rs"
 test = false

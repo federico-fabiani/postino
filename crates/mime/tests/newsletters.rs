@@ -1,4 +1,4 @@
-//! Twenty newsletter-shaped bodies through the same parse, sanitize and block path as synced mail.
+//! Twenty newsletter-shaped bodies through the same parse, store and block path as synced mail.
 //!
 //! The corpus deliberately mixes table layouts, remote heroes, tracking pixels, CSS, conditional
 //! comments, forms, iframes, SVG and inline `cid` images. It is platform-independent and runs on the
@@ -35,20 +35,7 @@ fn visible(view: &BodyView) -> (String, Vec<String>, Vec<String>) {
                 Block::Table(table) => {
                     for row in &table.rows {
                         for cell in &row.cells {
-                            for inline in &cell.inlines {
-                                match inline {
-                                    Inline::Text(run) => text.push_str(&run.text),
-                                    Inline::Link(link) => {
-                                        text.push_str(&link.text);
-                                        hrefs.push(link.href.clone());
-                                    }
-                                    Inline::Image(image) => {
-                                        text.push_str(&image.alt);
-                                        srcs.push(image.src.clone());
-                                    }
-                                    Inline::Break => {}
-                                }
-                            }
+                            walk(&cell.blocks, text, hrefs, srcs);
                         }
                     }
                 }
@@ -110,10 +97,83 @@ fn a_twenty_newsletter_corpus_renders_without_fetching_remote_content() {
             hrefs.iter().all(|href| href.starts_with("https://") || href.starts_with("http://") || href.starts_with("mailto:")),
             "newsletter {index} kept an unsupported link: {hrefs:?}"
         );
-        let sanitized = parsed.html.as_deref().unwrap_or_default().to_ascii_lowercase();
-        for forbidden in ["<script", "<iframe", "<form", "<svg", "javascript:", "onclick", "track.example.com", "cdn.example.com/hero.jpg"] {
-            assert!(!sanitized.contains(forbidden), "newsletter {index} kept {forbidden:?}: {sanitized}");
+        let sanitized = parsed.html.as_deref().unwrap_or_default();
+        assert!(sanitized.contains(&marker), "newsletter {index} lost its original markup: {sanitized}");
+        // Ingestion keeps the markup verbatim, so the safety property now lives in the renderer:
+        // no code, CSS or remote reference may reach the visible text.
+        let lower = text.to_ascii_lowercase();
+        for forbidden in [
+            "<script",
+            "<iframe",
+            "<svg",
+            "javascript:",
+            "onclick",
+            "track.example.com",
+            "cdn.example.com",
+            "texture.png",
+            "display:block",
+            "background:#fff",
+        ] {
+            assert!(!lower.contains(forbidden), "newsletter {index} rendered {forbidden:?}: {text}");
         }
     }
     assert!(blocked_total >= 2, "the tracker and hero images must be counted as blocked, got {blocked_total}");
+}
+
+/// The real pipeline a synced newsletter takes: parse, store as received, render. A layout table
+/// inside a layout cell must come out as a table, with its own header row and its own link, not as
+/// `a | b` text and not as two cells of the outer row.
+#[test]
+fn a_nested_layout_table_survives_parse_and_render() {
+    let html = concat!(
+        "<!doctype html><html><body>",
+        "<table role=\"presentation\" width=\"600\" cellpadding=\"0\" cellspacing=\"0\"><tr>",
+        "<td width=\"50%\" valign=\"top\" style=\"padding:16px\"><h1>Notizie</h1><p>Sommario</p></td>",
+        "<td width=\"50%\" valign=\"top\">",
+        "<table role=\"presentation\" width=\"300\"><tr>",
+        "<td><img src=\"cid:logo@example.com\" alt=\"Logo\"></td>",
+        "<td align=\"center\"><a href=\"https://example.com/leggi\">Leggi</a></td>",
+        "</tr></table>",
+        "</td></tr></table>",
+        "</body></html>"
+    );
+    let raw = format!(
+        "From: Redazione <redazione@example.com>\r\nTo: Ada <ada@example.com>\r\nSubject: Layout\r\nDate: Tue, 27 Oct 2026 10:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{html}"
+    );
+    let parsed = parse(raw.as_bytes(), &Limits::default()).expect("the newsletter parses");
+    let stored = parsed.html.as_deref().unwrap_or_default();
+    assert!(stored.contains("padding:16px"), "the stored HTML must keep the sender's style: {stored}");
+    let body = match render_body(stored) {
+        BodyView::Blocks(body) => body,
+        BodyView::Text(fallback) => panic!("the newsletter fell back to text: {:?}", fallback.reason),
+    };
+    let view = BodyView::Blocks(body);
+    let (text, hrefs, srcs) = visible(&view);
+    assert_eq!(text, "NotizieSommarioLogoLeggi");
+    assert_eq!(hrefs, ["https://example.com/leggi"]);
+    assert_eq!(srcs, ["cid:logo@example.com"]);
+
+    let BodyView::Blocks(body) = &view else {
+        panic!("expected blocks");
+    };
+    let Block::Table(outer) = &body.blocks[0] else {
+        panic!("the outer layout table is gone: {:?}", body.blocks[0]);
+    };
+    let cells = &outer.rows[0].cells;
+    assert_eq!(cells.len(), 2, "the two-column layout was flattened: {cells:?}");
+    let nested: Vec<&postino_mime::Table> = cells[1]
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Table(table) => Some(table),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(nested.len(), 1, "the nested layout table was flattened: {:?}", cells[1].blocks);
+    assert_eq!(nested[0].rows[0].cells.len(), 2);
+    // The first cell carries no `align`, so it keeps the default; the nested cell that asked for
+    // centring keeps it, because the walker reads the legacy attribute straight off the tag.
+    assert_eq!(cells[0].align, postino_mime::CellAlign::Default);
+    assert_eq!(nested[0].rows[0].cells[0].align, postino_mime::CellAlign::Default);
+    assert_eq!(nested[0].rows[0].cells[1].align, postino_mime::CellAlign::Center);
 }

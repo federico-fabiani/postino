@@ -6,7 +6,7 @@
 //! boundary. Nothing here loads a URL, a font, a form or a media element.
 
 use eframe::egui::{self, Align, FontFamily, FontId, Frame, Key, Layout, Margin, RichText, Ui, Vec2};
-use postino_mime::{Block, HeadingLevel, Inline, List, Style, Table, TextRun};
+use postino_mime::{Block, CellAlign, HeadingLevel, Inline, List, Style, Table, TextRun};
 
 use crate::app::{truncate_link_label, truncate_tooltip_url};
 use crate::reading::{self, ExtractedLink};
@@ -52,7 +52,7 @@ pub(crate) fn blocks(ui: &mut Ui, body: &postino_mime::Body, t: &Tokens, budget:
         ui.add_space(space::MD);
     }
     for block in &body.blocks {
-        if let Some(link) = paint(ui, block, t, budget, 0) {
+        if let Some(link) = paint(ui, block, t, budget, 0, Base::Body) {
             clicked = Some(link);
         }
         ui.add_space(space::LG);
@@ -60,12 +60,14 @@ pub(crate) fn blocks(ui: &mut Ui, body: &postino_mime::Body, t: &Tokens, budget:
     clicked
 }
 
-fn paint(ui: &mut Ui, block: &Block, t: &Tokens, budget: &mut usize, depth: usize) -> Option<ExtractedLink> {
+/// `base` carries the font of the container: body text at the document level, the smaller cell
+/// font inside a table. A heading keeps its own level either way.
+fn paint(ui: &mut Ui, block: &Block, t: &Tokens, budget: &mut usize, depth: usize, base: Base) -> Option<ExtractedLink> {
     if depth > MAX_PAINT_DEPTH {
         return None;
     }
     match block {
-        Block::Paragraph(runs) => inlines(ui, runs, t, budget, Base::Body),
+        Block::Paragraph(runs) => inlines(ui, runs, t, budget, base),
         Block::Heading { level, inlines: runs } => {
             let role = match level {
                 HeadingLevel::One => Role::Page,
@@ -75,13 +77,13 @@ fn paint(ui: &mut Ui, block: &Block, t: &Tokens, budget: &mut usize, depth: usiz
             ui.add_space(space::XS);
             inlines(ui, runs, t, budget, Base::Heading(role))
         }
-        Block::List(items) => list(ui, items, t, budget, depth),
+        Block::List(items) => list(ui, items, t, budget, depth, base),
         Block::Quote(inner) => {
             let mut clicked = None;
             Frame::new().fill(t.panel_alt).corner_radius(radius::CONTROL).inner_margin(Margin::symmetric(inset::LG, inset::MD)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 for block in inner {
-                    if let Some(link) = paint(ui, block, t, budget, depth + 1) {
+                    if let Some(link) = paint(ui, block, t, budget, depth + 1, base) {
                         clicked = Some(link);
                     }
                     ui.add_space(space::XS);
@@ -100,7 +102,7 @@ fn paint(ui: &mut Ui, block: &Block, t: &Tokens, budget: &mut usize, depth: usiz
             });
             None
         }
-        Block::Table(grid) => table(ui, grid, t, budget),
+        Block::Table(grid) => table(ui, grid, t, budget, depth),
         Block::Rule => {
             ui.add_space(space::XS);
             ui.separator();
@@ -109,7 +111,7 @@ fn paint(ui: &mut Ui, block: &Block, t: &Tokens, budget: &mut usize, depth: usiz
     }
 }
 
-fn list(ui: &mut Ui, list: &List, t: &Tokens, budget: &mut usize, depth: usize) -> Option<ExtractedLink> {
+fn list(ui: &mut Ui, list: &List, t: &Tokens, budget: &mut usize, depth: usize, base: Base) -> Option<ExtractedLink> {
     let mut clicked = None;
     for (index, item) in list.items.iter().enumerate() {
         ui.horizontal_top(|ui| {
@@ -119,7 +121,7 @@ fn list(ui: &mut Ui, list: &List, t: &Tokens, budget: &mut usize, depth: usize) 
             ui.add_space(space::SM);
             ui.vertical(|ui| {
                 for block in item {
-                    if let Some(link) = paint(ui, block, t, budget, depth + 1) {
+                    if let Some(link) = paint(ui, block, t, budget, depth + 1, base) {
                         clicked = Some(link);
                     }
                 }
@@ -130,7 +132,7 @@ fn list(ui: &mut Ui, list: &List, t: &Tokens, budget: &mut usize, depth: usize) 
     clicked
 }
 
-fn table(ui: &mut Ui, table: &Table, t: &Tokens, budget: &mut usize) -> Option<ExtractedLink> {
+fn table(ui: &mut Ui, table: &Table, t: &Tokens, budget: &mut usize, depth: usize) -> Option<ExtractedLink> {
     let mut clicked = None;
     if !table.caption.is_empty()
         && let Some(link) = inlines(ui, &table.caption, t, budget, Base::Heading(Role::Caption))
@@ -147,10 +149,19 @@ fn table(ui: &mut Ui, table: &Table, t: &Tokens, budget: &mut usize) -> Option<E
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = spacing;
             for cell in row.cells.iter().take(columns) {
-                ui.allocate_ui_with_layout(Vec2::new(cell_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                // `align` is a stored hint from the legacy `td`/`th` attribute; `Default` and `Left`
+                // paint the same way, so an unknown value never loses the text.
+                let layout = match cell.align {
+                    CellAlign::Default | CellAlign::Left => Layout::top_down(Align::Min),
+                    CellAlign::Center => Layout::top_down(Align::Center),
+                    CellAlign::Right => Layout::top_down(Align::Max),
+                };
+                ui.allocate_ui_with_layout(Vec2::new(cell_width, 0.0), layout, |ui| {
                     ui.set_width(cell_width);
-                    if let Some(link) = inlines(ui, &cell.inlines, t, budget, Base::Cell { header: cell.header }) {
-                        clicked = Some(link);
+                    for block in &cell.blocks {
+                        if let Some(link) = paint(ui, block, t, budget, depth + 1, Base::Cell { header: cell.header }) {
+                            clicked = Some(link);
+                        }
                     }
                 });
             }

@@ -272,8 +272,7 @@ impl PostinoApp {
         });
     }
 
-    /// The block view of one message, parsed from the stored sanitized fragment once per body.
-    /// The reading pane must never re-parse raw HTML: `body_html` is already the sanitized form.
+    /// The block view of one message, parsed from the stored HTML once per body.
     pub(super) fn rendered_body(&mut self, message: &Message) -> Arc<body::View> {
         let stale = match self.reading.body_cache.as_ref() {
             None => true,
@@ -910,8 +909,8 @@ impl PostinoApp {
         self.pgp_reading_row(ui, t, message.summary.id.as_str());
         // The three reply commands are enabled only while a received, valid invite is on screen.
         self.invite_ready = invite.as_ref().is_some_and(|invite| invite.valid && !invite.cancelled && invite.can_reply);
-        // The count is stored truth from sync, not a scan of `body_html`: the sanitizer removed the
-        // remote references, so the HTML cannot tell the pane that anything was blocked.
+        // The count is stored truth from sync (ADR-0010): the block renderer never fetches remote
+        // references, and this line tells the person how many remote images were blocked.
         if let Some(remote) = remote_images_text(message.remote_images) {
             ui.add_space(space::XS);
             ui.horizontal_wrapped(|ui| {
@@ -1609,7 +1608,7 @@ pub(super) struct BodyCache {
     view: Arc<body::View>,
 }
 
-/// The PGP state of the open message. `view` is the decrypted body, built once from the sanitized
+/// The PGP state of the open message. `view` is the decrypted body, built once from the
 /// text/html the engine returned; it is display-only and never written back to the store.
 pub(super) struct PgpReadingState {
     pub(super) message_id: String,
@@ -1721,7 +1720,7 @@ fn reading_context_menu(response: egui::Response, subject: String, sender: Strin
 }
 
 /// The remote-content line, or `None` when nothing was blocked. The count is the parser's stored
-/// fact carried by sync; the sanitized HTML deliberately contains no reference the pane could rescan.
+/// fact carried by sync; the block renderer paints only alt text for remote images.
 fn remote_images_text(count: u32) -> Option<String> {
     match count {
         0 => None,

@@ -1,10 +1,10 @@
-//! MIME parsing, HTML sanitization, HTML-to-text and RFC 5322 serialization.
+//! MIME parsing, HTML-to-text, the bounded block walker and RFC 5322 serialization.
 //!
 //! This is a foundation crate: it has no network, storage, UI or engine dependency. Every input is
 //! treated as hostile. The pipeline for received mail is
 //!
 //! ```text
-//! bytes → parse (bounded) → typed headers and parts → sanitize HTML → text alternative
+//! bytes → parse (bounded) → typed headers and parts → raw HTML (bounded) → text alternative
 //! ```
 //!
 //! and for composed mail
@@ -13,7 +13,8 @@
 //! OutgoingMessage → validate headers → deterministic boundaries → RFC 5322 bytes + envelope
 //! ```
 //!
-//! The parser is `mail-parser`; the HTML allowlist is `ammonia`; the serializer, quoted-printable,
+//! The parser is `mail-parser`; the HTML allowlist is `ammonia`, still exported as
+//! [`sanitize_html`] but no longer applied at ingestion. The serializer, quoted-printable,
 //! base64, RFC 2047 and RFC 2231 encoders are deliberately ours. A library that folds headers or
 //! writes boundaries would hide the injection and determinism rules that this crate has to own.
 //!
@@ -40,7 +41,7 @@ mod serialize;
 mod util;
 
 pub use blocks::{
-    Block, Body, BodyView, HeadingLevel, Image, Inline, Link, List, MAX_ALT_BYTES, MAX_BLOCKS, MAX_BODY_BYTES, MAX_DEPTH, MAX_LINK_BYTES,
+    Block, Body, BodyView, CellAlign, HeadingLevel, Image, Inline, Link, List, MAX_ALT_BYTES, MAX_BLOCKS, MAX_BODY_BYTES, MAX_DEPTH, MAX_LINK_BYTES,
     MAX_LIST_ITEMS, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, MAX_TEXT_CHARS, Style, Table, TableCell, TableRow, TextFallback, TextReason, TextRun,
     render_body,
 };

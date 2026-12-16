@@ -117,6 +117,9 @@ pub struct Sanitized {
 /// - no `style`, `class`, `id`, `on*` attributes and no scripts, forms, frames, SVG or MathML.
 /// - the output never exceeds `max_bytes`; when it would, it is cut between tags and
 ///   [`Sanitized::truncated`] is set.
+///
+/// It is no longer on the ingestion path: [`crate::parse`] stores the original markup, and the
+/// sandboxed renderer is the defence.
 #[must_use]
 pub fn sanitize_html(input: &str, max_bytes: usize) -> Sanitized {
     let mut truncated = false;
@@ -154,6 +157,10 @@ fn builder(counter: Arc<AtomicUsize>) -> Builder<'static> {
     let mut attributes: HashMap<&'static str, HashSet<&'static str>> = HashMap::new();
     attributes.insert("a", ["href", "title"].into_iter().collect());
     attributes.insert("img", ["src", "alt", "width", "height"].into_iter().collect());
+    // A layout table aligns its text with the legacy attribute, not with `style`, which is removed
+    // wholesale. Only the three values a renderer can honour survive; anything else is dropped.
+    attributes.insert("td", ["align"].into_iter().collect());
+    attributes.insert("th", ["align"].into_iter().collect());
 
     let mut builder = Builder::empty();
     builder
@@ -181,6 +188,12 @@ fn builder(counter: Arc<AtomicUsize>) -> Builder<'static> {
                 }
             }
             ("img", "alt") => Some(Cow::Borrowed(value)),
+            ("td" | "th", "align") => match value.trim().to_ascii_lowercase().as_str() {
+                "left" => Some(Cow::Borrowed("left")),
+                "center" => Some(Cow::Borrowed("center")),
+                "right" => Some(Cow::Borrowed("right")),
+                _ => None,
+            },
             ("img", "width" | "height") => {
                 if !value.is_empty() && value.chars().all(|character| character.is_ascii_digit()) {
                     Some(Cow::Borrowed(value))

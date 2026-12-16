@@ -3,9 +3,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use chrono::{DateTime, Utc};
 use mail_parser::{AddressList, DecodeProblems, HeaderForm, Message, MessageParser, PartFlags, PartKind};
 
-use crate::html_text::html_to_text;
+use crate::html_text::{find_ci, html_to_text, is_non_text_container, parse_tag, tag_end};
 use crate::model::{Attachment, Disposition, Mailbox, ParsedMessage, Warning};
-use crate::sanitize::sanitize_html;
 use crate::util::{contains_ci, strip_controls, truncate_chars, unfold_lossy};
 use crate::{Headers, Limits, MimeError};
 
@@ -14,7 +13,9 @@ use crate::{Headers, Limits, MimeError};
 /// The parser is tolerant: malformed structure is repaired where it can be and recorded in
 /// [`ParsedMessage::warnings`]. The only hard failures are the configured size, part, depth and
 /// header limits, an input that is not a message at all, or a panic caught by the last-resort
-/// guard. HTML in the result is always sanitized; remote images are never kept.
+/// guard. HTML in the result is the message's original markup, bounded by
+/// [`Limits::max_html_bytes`]: it is not sanitized here and may contain scripts, styles and remote
+/// sources. Render it only in a sandboxed view. Remote images are counted, never removed.
 pub fn parse(raw: &[u8], limits: &Limits) -> Result<ParsedMessage, MimeError> {
     let limits = limits.clamped();
     match catch_unwind(AssertUnwindSafe(|| parse_inner(raw, &limits))) {
@@ -83,17 +84,17 @@ fn parse_inner(raw: &[u8], limits: &Limits) -> Result<ParsedMessage, MimeError> 
     let html = html_part.as_ref().and_then(|part| read_html(part, limits, &mut warnings));
     let (html, remote_images_blocked) = match html {
         Some(raw_html) => {
-            let sanitized = sanitize_html(&raw_html, limits.max_html_bytes);
-            if sanitized.remote_images_blocked > 0 {
-                warn(&mut warnings, Warning::RemoteContentBlocked);
-            }
-            if sanitized.stripped || sanitized.failed {
-                warn(&mut warnings, Warning::SanitizerStripped);
-            }
-            if sanitized.truncated {
+            // Ingestion keeps the markup as it arrived: no allowlist, no rewrite, no reordering.
+            // The only change is the bound, cut on a character boundary so the string stays valid.
+            let kept = truncate_chars(&raw_html, limits.max_html_bytes);
+            if kept.len() != raw_html.len() {
                 warn(&mut warnings, Warning::Truncated);
             }
-            (Some(sanitized.html), sanitized.remote_images_blocked)
+            let remote = count_remote_images(kept);
+            if remote > 0 {
+                warn(&mut warnings, Warning::RemoteContentBlocked);
+            }
+            (Some(kept.to_owned()), remote)
         }
         None => (None, 0),
     };
@@ -211,6 +212,74 @@ fn read_html(part: &mail_parser::MessagePart<'_>, limits: &Limits, warnings: &mu
     let (text, problems) = part.text_checked()?;
     record_decode_problems(problems, warnings);
     Some(text.into_owned())
+}
+
+/// Count `<img>` elements whose `src` is an `http:`/`https:` URL.
+///
+/// The count is a report, not a filter: [`ParsedMessage::html`] keeps every source. The bodies of
+/// the non-text containers are skipped with the same rule as the body walker, so markup that only
+/// exists inside a script string is not counted. The scan is linear in the bounded fragment.
+fn count_remote_images(html: &str) -> usize {
+    let mut count = 0usize;
+    let mut index = 0usize;
+    let mut skip: Option<String> = None;
+    while index < html.len() {
+        if let Some(name) = skip.as_deref() {
+            let needle = format!("</{name}");
+            match find_ci(html.get(index..).unwrap_or_default(), &needle) {
+                Some(offset) => {
+                    index = index.saturating_add(offset);
+                    skip = None;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let Some(offset) = html.get(index..).and_then(|rest| rest.find('<')) else {
+            break;
+        };
+        let start = index.saturating_add(offset);
+        if html.get(start..).is_some_and(|rest| rest.starts_with("<!--")) {
+            match html.get(start..).and_then(|rest| rest.find("-->")) {
+                Some(end) => {
+                    index = start.saturating_add(end).saturating_add(3);
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let Some(end) = tag_end(html, start) else {
+            break;
+        };
+        index = end.saturating_add(1);
+        let Some(tag) = parse_tag(html.get(start..=end).unwrap_or_default()) else {
+            continue;
+        };
+        if tag.closing {
+            continue;
+        }
+        if is_non_text_container(&tag.name) {
+            skip = Some(tag.name);
+            continue;
+        }
+        if tag.name == "img" && tag.attribute("src").is_some_and(is_remote_source) {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
+/// Whether a `src` value names an `http` or `https` resource.
+///
+/// The check is deliberately shallow: the answer only feeds a warning, and no consumer of
+/// [`ParsedMessage::html`] may load the URL. Entity references in the attribute were already
+/// decoded by [`parse_tag`], so `&#104;ttps:` counts like `https:`.
+fn is_remote_source(value: &str) -> bool {
+    let value = value.trim_matches(|character: char| character.is_ascii_whitespace());
+    let Some(colon) = value.find(':') else {
+        return false;
+    };
+    value.get(..colon).is_some_and(|scheme| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
 }
 
 fn build_attachment(part: mail_parser::MessagePart<'_>, limits: &Limits, total_bytes: &mut usize, warnings: &mut Vec<Warning>) -> Attachment {

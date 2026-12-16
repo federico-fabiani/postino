@@ -6,11 +6,12 @@
 /// - list items start with `- `;
 /// - links become `label <url>`;
 /// - images become their `alt` text;
-/// - whitespace is collapsed, entities are decoded, and no tag survives.
+/// - whitespace is collapsed, entities are decoded, and no tag survives;
+/// - the content of scripts, styles, `noscript`, `template`, `svg`, `head`, `iframe` and `object`
+///   is skipped, so code, CSS and metadata never become text.
 ///
 /// The scan is linear in the input, never recurses and never allocates more than the input plus
-/// the text it emits. It is safe to call on untrusted HTML, though [`crate::sanitize_html`] output is
-/// the intended input.
+/// the text it emits. It is safe to call on raw, untrusted HTML.
 #[must_use]
 pub fn html_to_text(html: &str) -> String {
     let mut sink = Sink::default();
@@ -69,6 +70,12 @@ pub fn html_to_text(html: &str) -> String {
             continue;
         }
 
+        if is_non_text_container(&tag.name) {
+            // The element body is code, CSS, markup or metadata, never visible text.
+            skip = Some(tag.name.clone());
+            continue;
+        }
+
         match tag.name.as_str() {
             "br" | "hr" => sink.newline(),
             "li" => {
@@ -86,7 +93,6 @@ pub fn html_to_text(html: &str) -> String {
                     sink.start_link(href.to_owned());
                 }
             }
-            "script" | "style" => skip = Some(tag.name.clone()),
             name if is_block(name) => sink.newline(),
             _ => {}
         }
@@ -194,6 +200,16 @@ impl Sink {
 
 fn push_text(sink: &mut Sink, text: &str) {
     sink.text(text);
+}
+
+/// Elements whose content is never visible text: code, CSS, metadata, a nested document or a
+/// subtree that only exists for a plugin. The body walker and the plain-text fallback share this
+/// list, so both drop the same subtrees on raw, hostile input.
+pub(crate) const NON_TEXT_TAGS: &[&str] = &["script", "style", "noscript", "template", "svg", "head", "iframe", "object"];
+
+/// Whether the element's content must be skipped entirely rather than shown as text.
+pub(crate) fn is_non_text_container(name: &str) -> bool {
+    NON_TEXT_TAGS.contains(&name)
 }
 
 fn is_block(name: &str) -> bool {

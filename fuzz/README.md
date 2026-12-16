@@ -7,7 +7,8 @@ green on the stable Windows GNU host.
 | Target | Entry point | Why it exists |
 |---|---|---|
 | `mime_parse` | `postino_mime::parse` with default and tight limits | Every received body goes through this parser; the tight pass catches a limit regression. |
-| `html_sanitize` | `sanitize_html` and `html_to_text` | HTML is hostile input and the renderer trusts the sanitizer's subset. |
+| `html_sanitize` | `sanitize_html` and `html_to_text` | Legacy allowlist path, kept until `render_body` carries the same coverage. |
+| `html_blocks` | `render_body` and `html_to_text` | Since ADR-0010 the block walker reads the stored markup as it arrived, so it is the first untrusted consumer. |
 | `pgp_mime_detect` | `pgp_mime::detect` and `split_outgoing` | PGP/MIME structure parsing runs on exact retained bytes before OpenPGP parsing. |
 | `calendar_parse` | `calendar::parse_invite` | `.ics` invites are attacker-controlled text and the third-party parser is treated as untrusted. |
 
@@ -59,10 +60,11 @@ Linux or macOS can seed manually; the Windows script does it automatically:
 
 ```sh
 mkdir -p fuzz/corpus/mime_parse fuzz/corpus/pgp_mime_detect
-mkdir -p fuzz/corpus/html_sanitize fuzz/corpus/calendar_parse
+mkdir -p fuzz/corpus/html_sanitize fuzz/corpus/html_blocks fuzz/corpus/calendar_parse
 cp crates/mime/tests/fixtures/*.eml fuzz/corpus/mime_parse/
 cp crates/mime/tests/fixtures/*.eml fuzz/corpus/pgp_mime_detect/
 cp fuzz/seeds/html.html fuzz/corpus/html_sanitize/seed.html
+cp fuzz/seeds/html.html fuzz/corpus/html_blocks/seed.html
 cp fuzz/seeds/calendar.ics fuzz/corpus/calendar_parse/seed.ics
 ```
 

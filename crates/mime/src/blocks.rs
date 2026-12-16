@@ -1,19 +1,20 @@
-//! Bounded block model for a stored, already-sanitized HTML body fragment.
+//! Bounded block model for a stored HTML body fragment.
 //!
-//! The input is [`crate::sanitize_html`] output: the allowlisted subset the store keeps. This module
-//! never parses raw HTML, never resolves a URL, never fetches anything and never talks to a window.
-//! It is the headless half of the P11a reading-pane renderer: a shell maps [`Block`] to its own
-//! widgets, and [`BodyView::Text`] keeps a damaged or oversized body readable.
+//! The input is the message's original markup, as [`crate::parse`] stored it: raw and hostile. This
+//! module never resolves a URL, never fetches anything and never talks to a window. It is the
+//! headless half of the P11a reading-pane renderer: a shell maps [`Block`] to its own widgets, and
+//! [`BodyView::Text`] keeps a damaged or oversized body readable. A sandboxed renderer, not this
+//! parser, is the defence against the markup itself.
 //!
 //! The emitted tree carries text and structure, never markup:
 //!
-//! - scripts, styles and the other clean-content containers are dropped with their body even if a
-//!   caller passes unsanitized input by mistake, and no tag, attribute or `on*` handler is copied;
-//! - an image keeps a `cid:` source only, so no remote URL can be painted; a removed remote image
-//!   leaves only its alt text;
-//! - a link keeps the exact sanitized `href`, including userinfo or a backslash, so the app's P6c
-//!   gate (`reading::find_links` / `reading::is_allowed_url`) computes the same effective
-//!   destination it would have computed in the text fallback. This module opens nothing.
+//! - scripts, styles and the other non-text containers are skipped with their body, and no tag,
+//!   attribute or `on*` handler is copied;
+//! - an image keeps a `cid:` source only, so no remote URL can be painted; a remote image leaves
+//!   only its alt text;
+//! - a link keeps the exact stored `href`, including userinfo or a backslash, so the app's P6c gate
+//!   (`reading::find_links` / `reading::is_allowed_url`) computes the same effective destination it
+//!   would have computed in the text fallback. This module opens nothing.
 //!
 //! Bounds: [`MAX_BODY_BYTES`] of input, [`MAX_DEPTH`] nested containers, [`MAX_BLOCKS`] blocks,
 //! [`MAX_TEXT_CHARS`] of visible text (including link labels and image alt text), [`MAX_TABLE_ROWS`]
@@ -21,19 +22,18 @@
 //! link and image source and [`MAX_ALT_BYTES`] per alt text. Anything clipped sets
 //! [`Body::truncated`]; the scan is linear and never recurses on input nesting.
 
-use crate::html_text::{Tag, decode_entities, find_ci, html_to_text, parse_tag, tag_end};
-use crate::sanitize::CLEAN_CONTENT_TAGS;
+use crate::html_text::{Tag, decode_entities, find_ci, html_to_text, is_non_text_container, parse_tag, tag_end};
 use crate::util::truncate_chars;
 
-/// Largest sanitized fragment accepted by [`render_body`].
+/// Largest HTML fragment accepted by [`render_body`].
 ///
-/// It matches [`crate::Limits::HARD_MAX_HTML_BYTES`], the ceiling a configured sanitizer may use, so
-/// a legitimate stored body is never rejected. A larger input becomes a bounded text fallback
-/// instead of being parsed.
+/// It matches [`crate::Limits::HARD_MAX_HTML_BYTES`], the ceiling a configured parser may use, so a
+/// legitimate stored body is never rejected. A larger input becomes a bounded text fallback instead
+/// of being parsed.
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
-/// Maximum nested block depth (quote, list item, table cell). Deeper input is flattened into the
-/// current container and marks the body truncated.
+/// Maximum nested block depth (quote, list item, table cell, a table inside a cell). Deeper input is
+/// flattened into the current container and marks the body truncated.
 pub const MAX_DEPTH: usize = 32;
 
 /// Maximum number of blocks in one rendered body. A hostile body of many tiny paragraphs stops here.
@@ -136,6 +136,25 @@ pub enum HeadingLevel {
     Three,
 }
 
+/// Horizontal alignment hint of a table cell.
+///
+/// Email layout tables express alignment with the legacy `align` attribute on `td`/`th`. The
+/// sanitizer keeps no `style`, so an inline `text-align` declaration is never read: only the
+/// attribute is honoured, and any other value becomes [`CellAlign::Default`]. This is a stored
+/// hint, not a rendering decision; the shell may ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CellAlign {
+    /// No usable hint: the shell uses its own default alignment.
+    #[default]
+    Default,
+    /// `align="left"`.
+    Left,
+    /// `align="center"`.
+    Center,
+    /// `align="right"`.
+    Right,
+}
+
 /// A list block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct List {
@@ -145,8 +164,9 @@ pub struct List {
     pub items: Vec<Vec<Block>>,
 }
 
-/// A simple table. The sanitizer removes spans, so every row has at most [`MAX_TABLE_COLUMNS`]
-/// cells and no cell merges.
+/// A simple table. Spans are ignored, so every row has at most [`MAX_TABLE_COLUMNS`] cells and no
+/// cell merges. A cell keeps its own block list, so a nested layout table survives as
+/// a [`Block::Table`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     /// Caption text, empty when the source had none.
@@ -167,9 +187,13 @@ pub struct TableRow {
 pub struct TableCell {
     /// Whether the cell came from a `<th>` or a row inside `<thead>`.
     pub header: bool,
-    /// Cell content flattened to inline runs, one per paragraph, with a [`Inline::Break`] between
-    /// blocks. Nested tables are flattened to `a | b` text.
-    pub inlines: Vec<Inline>,
+    /// The cell's `align` attribute, or [`CellAlign::Default`] when it had none. A stored hint the
+    /// shell may ignore.
+    pub align: CellAlign,
+    /// Cell content as blocks, in reading order. A nested layout table stays a [`Block::Table`]
+    /// instead of collapsing into `a | b` text, so an email built from layout tables keeps its
+    /// structure.
+    pub blocks: Vec<Block>,
 }
 
 /// One inline run inside a paragraph, heading or table cell.
@@ -214,7 +238,7 @@ pub struct Style {
 pub struct Link {
     /// Visible label, with whitespace collapsed. Empty labels are never emitted.
     pub text: String,
-    /// The sanitized destination exactly as stored: no rewriting, no decoding, no normalisation.
+    /// The stored destination exactly as it arrived: no rewriting, no decoding, no normalisation.
     /// The app must still pass it through the P6c gate before opening it.
     pub href: String,
 }
@@ -258,11 +282,13 @@ impl Body {
     }
 }
 
-/// Parse a stored, already-sanitized HTML fragment into a bounded block tree.
+/// Parse a stored HTML fragment into a bounded block tree.
 ///
-/// The parser is deliberately more tolerant than an HTML DOM: unclosed tags are closed at the end
-/// of the input, stray end tags are ignored and an unknown element is unwrapped so its text stays
-/// readable. It is never allowed to panic, recurse on input nesting or allocate without a bound.
+/// The input is treated as hostile markup, not as a trusted fragment. The parser is deliberately
+/// more tolerant than an HTML DOM: unclosed tags are closed at the end of the input, stray end tags
+/// are ignored, an unknown element is unwrapped so its text stays readable, and the content of the
+/// non-text containers is skipped. It is never allowed to panic, recurse on input nesting or
+/// allocate without a bound.
 #[must_use]
 pub fn render_body(html: &str) -> BodyView {
     if html.len() > MAX_BODY_BYTES {
@@ -528,7 +554,7 @@ enum Kind {
     Item,
     Table { head: bool, rows: Vec<TableRow> },
     Row { head: bool, cells: Vec<TableCell> },
-    Cell { header: bool },
+    Cell { header: bool, align: CellAlign },
     Heading { level: HeadingLevel },
     Pre,
 }
@@ -619,7 +645,7 @@ impl Parser {
             index = end.saturating_add(1);
             if tag.closing {
                 self.end_tag(&tag.name);
-            } else if CLEAN_CONTENT_TAGS.contains(&tag.name.as_str()) {
+            } else if is_non_text_container(&tag.name) {
                 skip = Some(tag.name);
             } else {
                 self.start_tag(&tag);
@@ -665,8 +691,8 @@ impl Parser {
             "thead" => self.set_table_head(true),
             "tbody" | "tfoot" => self.set_table_head(false),
             "tr" => self.start_row(),
-            "td" => self.start_cell(false),
-            "th" => self.start_cell(true),
+            "td" => self.start_cell(false, tag.attribute("align")),
+            "th" => self.start_cell(true, tag.attribute("align")),
             "caption" => self.flush_para(),
             "br" => self.line_break(),
             "hr" => {
@@ -949,7 +975,7 @@ impl Parser {
         }
     }
 
-    fn start_cell(&mut self, header: bool) {
+    fn start_cell(&mut self, header: bool, align: Option<&str>) {
         if matches!(self.top_kind(), Some(Kind::Cell { .. })) {
             self.close_cell();
         }
@@ -961,7 +987,7 @@ impl Parser {
             _ => return,
         };
         self.flush_para();
-        self.push_frame(Kind::Cell { header: header || row_head });
+        self.push_frame(Kind::Cell { header: header || row_head, align: cell_align(align) });
     }
 
     fn close_cell(&mut self) {
@@ -972,14 +998,16 @@ impl Parser {
         let Some(frame) = self.frames.pop() else {
             return;
         };
-        let header = matches!(frame.kind, Kind::Cell { header: true });
-        let inlines = flatten_blocks(&frame.container.blocks);
+        let Kind::Cell { header, align } = frame.kind else {
+            return;
+        };
+        let blocks = frame.container.blocks;
         let mut overflow = false;
         if let Some(parent) = self.frames.last_mut()
             && let Kind::Row { cells, .. } = &mut parent.kind
         {
             if cells.len() < MAX_TABLE_COLUMNS {
-                cells.push(TableCell { header, inlines });
+                cells.push(TableCell { header, align, blocks });
             } else {
                 overflow = true;
             }
@@ -1077,6 +1105,24 @@ impl Parser {
     }
 }
 
+/// Accept only the three legacy alignment values. Anything else, including `justify` and a
+/// `text-align` declaration (the sanitizer removes `style`), is [`CellAlign::Default`].
+fn cell_align(value: Option<&str>) -> CellAlign {
+    let Some(value) = value else {
+        return CellAlign::Default;
+    };
+    let value = value.trim_matches(|character: char| character.is_ascii_whitespace());
+    if value.eq_ignore_ascii_case("left") {
+        CellAlign::Left
+    } else if value.eq_ignore_ascii_case("center") {
+        CellAlign::Center
+    } else if value.eq_ignore_ascii_case("right") {
+        CellAlign::Right
+    } else {
+        CellAlign::Default
+    }
+}
+
 fn has_visible(inlines: &[Inline]) -> bool {
     inlines.iter().any(|inline| match inline {
         Inline::Text(run) => !run.text.trim().is_empty(),
@@ -1094,7 +1140,7 @@ fn trim_pre(text: &str) -> String {
 /// Accept only an absolute `http`, `https` or `mailto` destination and keep it verbatim.
 ///
 /// The value is not normalised on purpose: the P6c gate in the app must see exactly what the
-/// sanitizer stored, so a userinfo or backslash trick cannot be resolved differently by the two
+/// message stored, so a userinfo or backslash trick cannot be resolved differently by the two
 /// layers. `cid:` is a valid image scheme, never a link.
 fn safe_href(value: &str) -> Option<String> {
     let value = value.trim_matches(|character: char| character.is_ascii_whitespace());
@@ -1150,7 +1196,7 @@ fn flatten_blocks(blocks: &[Block]) -> Vec<Inline> {
     out
 }
 
-/// Flatten one nested block for a table cell or for [`Body::plain_text`]. Recursion is bounded by
+/// Flatten one nested block to inline runs for [`Block::plain_text`]. Recursion is bounded by
 /// [`MAX_DEPTH`] because the tree itself is.
 fn flatten_block(block: &Block) -> Vec<Inline> {
     match block {
@@ -1192,7 +1238,7 @@ fn flatten_block(block: &Block) -> Vec<Inline> {
                     if !first {
                         out.push(Inline::Text(TextRun { text: " | ".to_owned(), style: Style::default() }));
                     }
-                    out.extend(cell.inlines.clone());
+                    out.extend(flatten_blocks(&cell.blocks));
                     first = false;
                 }
                 if !first {

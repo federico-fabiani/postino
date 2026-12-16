@@ -7,11 +7,11 @@ with parser-level depth and part limits, which this crate refuses to reimplement
 that allocates first and reports later.
 
 Turns hostile RFC 5322/2045 bytes into a typed message, and a composed message into deterministic
-RFC 5322 bytes. This is the P4a half of M1: parsing, sanitization, HTML-to-text and serialization.
+RFC 5322 bytes. This is the P4a half of M1: parsing, HTML-to-text, the bounded block walker and serialization.
 Attachment blob storage and engine wiring are P4b; IMAP byte transport is P5.
 
 ```
-bytes → parse (bounded) → Headers + body parts → sanitize HTML → text alternative
+bytes → parse (bounded) → Headers + body parts → HTML stored as received → text alternative
 OutgoingMessage → validate → deterministic boundaries → RFC 5322 bytes + envelope
 ```
 
@@ -29,9 +29,11 @@ mitigations it implements.
 - **Tolerant but recorded.** Missing boundaries, truncated base64, unknown charsets and broken
   nesting produce `Warning`s; the message stays readable. Only a hard limit, a non-message or a
   caught panic fails the whole parse.
-- **HTML is sanitized on receipt, never trusted.** `ParsedMessage::html` is allowlist output. Remote
-  images are removed and counted; `data:`, `file:`, `vbscript:`, `javascript:`, protocol-relative
-  and relative URLs never survive.
+- **HTML is stored as it arrived, never trusted.** `ParsedMessage::html` is the decoded part cut at
+  `max_html_bytes`, with no attribute rewrite, no tag removal and no image filtering (ADR-0010).
+  Remote `http`/`https` image sources are counted into `remote_images_blocked`; the reference stays
+  in the stored bytes. The defence is downstream: the block walker never fetches, never resolves a
+  URL and never opens a window, and every other consumer treats the markup as text.
 - **Header injection is a hard error on send.** CR, LF, NUL and every other control character in a
   subject, display name, address or attachment name is `MimeError::HeaderInjection`; nothing is
   stripped and sent anyway. `Bcc` is validated and kept out of `raw`, in the envelope only.
@@ -54,7 +56,7 @@ Body selection:
 | `multipart/alternative` | first `text/plain` for `text`, first `text/html` for `html` | an unknown alternative becomes an attachment |
 | `multipart/related` | first suitable branch | later parts are inline attachments with `Content-ID` |
 | `multipart/mixed`, nested | first suitable branch | every remaining leaf is an attachment |
-| HTML only | `text = html_to_text(sanitized_html)` | — |
+| HTML only | `text = html_to_text(stored_html)` | — |
 
 `Headers` keeps names as written, values decoded and unfolded, duplicates in order, and first/all
 case-insensitive lookups. A malformed address list keeps what parsed and leaves the raw value in
@@ -64,7 +66,11 @@ Attachment `data` is bounded by `max_part_bytes` and `max_total_attachment_bytes
 true when the bytes are incomplete: oversized, over budget, or a `message/rfc822` part kept as
 metadata. `size` is always the decoded size. `content_id` has no angle brackets.
 
-## HTML allowlist
+## Legacy HTML allowlist
+
+`sanitize_html` is no longer on the ingestion path. It survives one release for the tests and the
+`html_sanitize` fuzz target, and its coverage moves to the block walker before it is deleted. The
+rules below describe that function, not `parse`.
 
 Tags: `p br div span strong b em i u s small sub sup blockquote pre code ul ol li dl dt dd h1 h2 h3
 h4 h5 h6 a img table thead tbody tfoot tr td th hr figure figcaption caption colgroup col`.
@@ -74,6 +80,8 @@ h4 h5 h6 a img table thead tbody tfoot tr td th hr figure figcaption caption col
 - `img`: `src` only for a non-empty `cid:` value, plus `alt`, `width`, `height` (digits only). An
   `http`/`https` image is counted in `remote_images_blocked`; an image whose source is blocked is
   removed entirely, not left as an empty `<img>`.
+- `td`, `th`: `align` only, and only `left`, `center` or `right`; the value is compared whole, so
+  `justify` and a CSS injection in the same attribute are dropped.
 - All other attributes are removed: no `on*`, `style`, `class`, `id`, `srcset`, `formaction`.
 - Removed with their content: `script`, `style`, `iframe`, `object`, `embed`, `svg`, `math`,
   `template`, `noscript`, `video`, `audio`, `canvas`. `form`, `input` and `button` tags are
@@ -93,8 +101,9 @@ are decoded and no tag survives. It is a single linear scan with no recursion an
 
 ## Block model
 
-`render_body(&str) -> BodyView` turns the **stored, already-sanitized** fragment into a bounded,
-UI-independent block tree; it is not a second sanitizer and never parses raw mail.
+`render_body(&str) -> BodyView` turns the **stored fragment, exactly as it arrived**, into a
+bounded, UI-independent block tree. It is not a second parser and not a sanitizer: it treats the
+input as hostile markup, which is why it is a fuzz target of its own.
 
 - Blocks: `Paragraph`, `Heading{1..3}`, `List{ordered}`, `Quote`, `Pre`, `Table` (caption, header
   cells, rows), `Rule`. Inlines: `Text{style}`, `Link{text, href}`, `Image{alt, src}`, `Break`.
@@ -103,7 +112,7 @@ UI-independent block tree; it is not a second sanitizer and never parses raw mai
   non-empty `cid:` source and expose `alt` for display. No URL is fetched or resolved.
 - When nothing structured remains, `BodyView::Text` carries the `html_to_text` fallback and a
   reason (`Empty`, `TooLarge`).
-- Bounds: 8 MiB input (the sanitizer's hard ceiling), depth 32, 4096 blocks, 1 Mi visible chars
+- Bounds: 8 MiB input (the parser's hard ceiling), depth 32, 4096 blocks, 1 Mi visible chars
   (text, link labels and image alt text together), 256 list items / rows, 32 columns, 4096-byte
   links, 1024-byte alt text; any clip — including a dropped over-long link or an unclosed tail —
   sets `truncated`.
@@ -131,9 +140,9 @@ matter here.
   bytes. Boundaries bump a counter if the token appears in a body.
 - **RFC 2231.** Non-ASCII or long attachment names use `filename*=UTF-8''…`; names over 48 encoded
   bytes become numbered continuations that fold cleanly.
-- **HTML is not rewritten on send.** A compose layer may legitimately emit markup the reader
-  allowlist does not render; sanitization happens in `parse`, on receipt. Round-trip tests compare
-  against the sanitized form.
+- **HTML is not rewritten on send.** A compose layer may legitimately emit markup the reader does
+  not lay out; the reader stores it verbatim on receipt, the same way it stores a stranger's. Round-trip
+  tests compare against the source.
 
 ## Errors and warnings
 

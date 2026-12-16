@@ -1,7 +1,7 @@
 //! The reading-pane renderer policy: what the stored body may become.
 //!
-//! The fragment this module sees is the *stored* sanitized HTML written at ingestion, never the raw
-//! message. `SubsetBodyRenderer` hands it to the bounded block parser in `postino-mime`; a body the
+//! The HTML this module sees is the *stored* HTML written at ingestion (raw markup per ADR-0010,
+//! or sanitized markup on older rows). `SubsetBodyRenderer` hands it to the bounded block parser in `postino-mime`; a body the
 //! parser cannot turn into blocks keeps the stored text alternative and names the reason, which is
 //! the only place the text view is still used. No URL is resolved, fetched or painted here, and
 //! there is no egui in this file: P11b can swap the renderer behind [`BodyRenderer`] without
@@ -12,7 +12,7 @@ use postino_mime::{Body, BodyView, TextReason as MimeTextReason, render_body};
 /// The stored body of one message, as the store hands it to the reading pane.
 #[derive(Clone, Copy, Debug)]
 pub struct StoredBody<'a> {
-    /// The sanitized fragment stored at ingestion; `None` for plain-text mail and older rows.
+    /// The HTML body stored at ingestion (raw markup per ADR-0010); `None` for plain-text mail.
     pub html: Option<&'a str>,
     /// The stored text alternative, already plain text when only HTML existed.
     pub text: &'a str,
@@ -21,7 +21,7 @@ pub struct StoredBody<'a> {
 /// Why the pane shows the text view instead of blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextReason {
-    /// The stored message has no sanitized HTML fragment at all.
+    /// The stored message has no HTML body at all.
     NoHtml,
     /// The fragment produced no visible block.
     Empty,
@@ -32,20 +32,20 @@ pub enum TextReason {
 /// What the reading pane paints below the caption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum View {
-    /// The bounded block model parsed from the sanitized fragment.
+    /// The bounded block model parsed from the stored HTML.
     Blocks(Body),
     /// The stored text alternative, with the reason blocks are unavailable.
     Text { text: String, reason: TextReason },
 }
 
-/// The policy seam: stored body in, view out. A renderer never parses raw HTML and never loads
-/// anything; P11b's sandboxed webview backend would return the same view type.
+/// The policy seam: stored body in, view out. A renderer never trusts raw HTML to execute or fetch;
+/// P11b's sandboxed webview backend would return the same view type.
 pub trait BodyRenderer {
     /// Map one stored body to a view.
     fn render(&self, stored: &StoredBody<'_>) -> View;
 }
 
-/// The M0-M4 renderer: the already-sanitized subset through the bounded block parser.
+/// The M0-M4 renderer: turns the stored HTML into bounded blocks, skipping hostile/non-text tags.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SubsetBodyRenderer;
 
@@ -214,20 +214,7 @@ mod tests {
                     Block::Table(table) => {
                         for row in &table.rows {
                             for cell in &row.cells {
-                                for inline in &cell.inlines {
-                                    match inline {
-                                        Inline::Text(run) => text.push_str(&run.text),
-                                        Inline::Link(link) => {
-                                            text.push_str(&link.text);
-                                            hrefs.push(link.href.clone());
-                                        }
-                                        Inline::Image(image) => {
-                                            text.push_str(&image.alt);
-                                            srcs.push(image.src.clone());
-                                        }
-                                        Inline::Break => {}
-                                    }
-                                }
+                                walk(&cell.blocks, text, hrefs, srcs);
                             }
                         }
                     }

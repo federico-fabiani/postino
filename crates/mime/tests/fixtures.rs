@@ -29,56 +29,57 @@ fn simple_text_plain() {
 }
 
 #[test]
-fn alternative_prefers_plain_and_sanitizes_html() {
+fn alternative_prefers_plain_and_keeps_the_html_verbatim() {
     let message = load(include_bytes!("fixtures/alternative.eml"));
     assert_eq!(message.subject, "Aggiornamento città");
     let text = message.text.as_deref().expect("text");
     assert!(text.contains("Città, aggiornamento pronto."), "{text}");
     let html = message.html.as_deref().expect("html");
-    assert!(html.contains("<strong>aggiornamento</strong>"), "{html}");
-    assert!(!html.contains("<html"), "{html}");
-    assert!(!html.contains("<body"), "{html}");
+    assert!(html.contains("<p>Città, <strong>aggiornamento</strong> pronto.</p>"), "{html}");
+    // The document wrapper the sender wrote is no longer stripped at ingestion.
+    assert!(html.contains("<html><body>"), "{html}");
+    assert!(html.contains("</body></html>"), "{html}");
     assert!(message.attachments.is_empty(), "{:?}", message.attachments);
     assert!(message.is_multipart);
     assert!(!warnings(&message).contains(&Warning::BadCharset), "{:?}", message.warnings);
 }
 
 #[test]
-fn newsletter_blocks_remote_images_and_converts_text() {
+fn newsletter_keeps_raw_markup_counts_remote_images_and_converts_text() {
     let message = load(include_bytes!("fixtures/newsletter.eml"));
     assert_eq!(message.subject, "Notizie di ottobre");
     assert_eq!(message.remote_images_blocked, 2);
     let html = message.html.as_deref().expect("html");
+    // Ingestion is lossless now: the stylesheet, the script, the table and both remote sources are
+    // exactly what arrived. The sandboxed renderer, not the parser, is the defence.
+    assert!(html.contains("<style>body { color: #173D32 }</style>"), "{html}");
+    assert!(html.contains("<script>alert('tracking')</script>"), "{html}");
     assert!(html.contains("<h1>Notizie di ottobre</h1>"), "{html}");
-    assert!(html.contains("<table>"), "{html}");
-    assert!(html.contains("rel=\"noopener noreferrer\""), "{html}");
-    assert!(!html.contains("<script"), "{html}");
-    assert!(!html.contains("alert"), "{html}");
-    assert!(!html.contains("tracker.example"), "{html}");
-    assert!(!html.contains("cdn.example.com"), "{html}");
-    assert!(!html.contains("<img"), "{html}");
-    assert!(!html.contains("<style"), "{html}");
+    assert!(html.contains("<table><thead><tr><th>Voce</th><th>Valore</th></tr></thead>"), "{html}");
+    assert!(html.contains("src=\"https://cdn.example.com/banner.png\""), "{html}");
+    assert!(html.contains("src=\"https://tracker.example.com/pixel.gif\""), "{html}");
+    // The text alternative drops the script and the stylesheet content.
     let text = message.text.as_deref().expect("text");
     assert!(text.contains("Notizie di ottobre"), "{text}");
     assert!(text.contains("- Prima novità"), "{text}");
     assert!(text.contains("Leggi tutto <https://example.com/leggi>"), "{text}");
+    assert!(!text.contains("alert('tracking')"), "{text}");
+    assert!(!text.contains("color: #173D32"), "CSS leaked into the text alternative: {text}");
     assert!(!text.contains("<p>"), "{text}");
-    assert!(!text.contains("</"), "{text}");
+    assert!(!text.contains("<script"), "{text}");
     assert!(warnings(&message).contains(&Warning::RemoteContentBlocked));
-    assert!(warnings(&message).contains(&Warning::SanitizerStripped));
     assert!(message.attachments.is_empty());
     assert!(!message.is_multipart);
 }
 
 #[test]
-fn remote_images_are_counted_without_losing_the_inline_cid() {
+fn remote_images_are_counted_and_kept_verbatim() {
     let message = load(include_bytes!("fixtures/remote_images.eml"));
     assert_eq!(message.remote_images_blocked, 2, "the parser must count exactly the two http(s) images");
     let html = message.html.as_deref().expect("html");
     assert!(html.contains("src=\"cid:logo@example.com\""), "the inline cid image must stay: {html}");
-    assert!(!html.contains("cdn.example.com"), "{html}");
-    assert!(!html.contains("tracker.example.com"), "{html}");
-    assert!(!html.contains("http://") && !html.contains("https://"), "a remote source survived: {html}");
+    assert!(html.contains("src=\"https://cdn.example.com/banner.png\""), "a remote source must stay verbatim: {html}");
+    assert!(html.contains("src=\"https://tracker.example.com/pixel.gif\""), "{html}");
     assert!(warnings(&message).contains(&Warning::RemoteContentBlocked));
 }
 
@@ -146,33 +147,31 @@ fn quoted_printable_body_and_base64_attachment() {
 }
 
 #[test]
-fn xss_corpus_is_dead() {
+fn xss_corpus_keeps_markup_but_text_and_blocks_stay_inert() {
     let message = load(include_bytes!("fixtures/xss.eml"));
     let html = message.html.as_deref().expect("html");
-    let lower = html.to_ascii_lowercase();
-    for forbidden in [
-        "<script",
-        "javascript:",
-        "vbscript:",
-        "data:",
-        "onerror",
-        "onclick",
-        "style=",
-        "<iframe",
-        "<form",
-        "<input",
-        "<button",
-        "<svg",
-        "<img",
-        "evil.example",
-        "href=\"//",
-    ] {
-        assert!(!lower.contains(forbidden), "{forbidden} survived: {html}");
-    }
-    assert!(html.contains("Testo sicuro"), "{html}");
-    assert!(html.contains("rel=\"noopener noreferrer\""));
-    assert!(message.text.as_deref().expect("text").contains("Testo sicuro"));
-    assert!(warnings(&message).contains(&Warning::SanitizerStripped));
+    // Ingestion preserves the hostile markup: the payloads leave this crate untouched. Nothing
+    // below renders them; the sandboxed renderer owns that decision.
+    assert!(html.contains("<script>alert('x')</script>"), "{html}");
+    assert!(html.contains("onerror=\"alert(1)\""), "{html}");
+    assert!(html.contains("style=\"color:red\""), "{html}");
+
+    // The text alternative never contains script or CSS content.
+    let text = message.text.as_deref().expect("text");
+    assert!(text.contains("Testo sicuro"), "{text}");
+    assert!(!text.contains("alert('x')"), "{text}");
+    assert!(!text.contains("color:red"), "{text}");
+
+    // The block model drops every dangerous destination and paints no non-cid image.
+    let postino_mime::BodyView::Blocks(body) = postino_mime::render_body(html) else {
+        panic!("the xss corpus must render as blocks");
+    };
+    let blocks = body.plain_text();
+    assert!(blocks.contains("Testo sicuro"), "{blocks}");
+    assert!(!blocks.contains("alert"), "{blocks}");
+    assert!(!blocks.contains("onerror"), "{blocks}");
+    assert!(!blocks.contains("javascript:"), "{blocks}");
+    assert!(!blocks.contains("color:red"), "{blocks}");
     assert_eq!(message.remote_images_blocked, 0);
 }
 

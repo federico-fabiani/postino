@@ -1,6 +1,6 @@
 use postino_mime::{
-    Block, Body, BodyView, HeadingLevel, Image, Inline, MAX_ALT_BYTES, MAX_BLOCKS, MAX_BODY_BYTES, MAX_LINK_BYTES, MAX_LIST_ITEMS, MAX_TABLE_COLUMNS,
-    MAX_TABLE_ROWS, MAX_TEXT_CHARS, TextReason, html_to_text, render_body, sanitize_html,
+    Block, Body, BodyView, CellAlign, HeadingLevel, Image, Inline, MAX_ALT_BYTES, MAX_BLOCKS, MAX_BODY_BYTES, MAX_LINK_BYTES, MAX_LIST_ITEMS,
+    MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, MAX_TEXT_CHARS, TextReason, html_to_text, render_body, sanitize_html,
 };
 
 fn parsed(html: &str) -> Body {
@@ -32,7 +32,7 @@ fn collect_inlines(body: &Body) -> Vec<Inline> {
                     out.extend(table.caption.iter().cloned());
                     for row in &table.rows {
                         for cell in &row.cells {
-                            out.extend(cell.inlines.iter().cloned());
+                            walk(&cell.blocks, out);
                         }
                     }
                 }
@@ -83,7 +83,7 @@ fn visible_chars(blocks: &[Block]) -> usize {
             Block::List(list) => list.items.iter().map(|item| visible_chars(item)).sum(),
             Block::Pre(text) => text.chars().count(),
             Block::Table(table) => {
-                inlines_chars(&table.caption) + table.rows.iter().flat_map(|row| &row.cells).map(|cell| inlines_chars(&cell.inlines)).sum::<usize>()
+                inlines_chars(&table.caption) + table.rows.iter().flat_map(|row| &row.cells).map(|cell| visible_chars(&cell.blocks)).sum::<usize>()
             }
             Block::Rule => 0,
         })
@@ -175,19 +175,93 @@ fn tables_keep_caption_header_cells_and_emphasis() {
     assert_eq!(table.rows.len(), 2);
     assert!(table.rows[0].cells.iter().all(|cell| cell.header));
     assert!(!table.rows[1].cells.iter().any(|cell| cell.header));
-    let value = table.rows[1].cells[1].inlines.iter().map(Inline::plain_text).collect::<String>();
+    let value = table.rows[1].cells[1].blocks[0].plain_text();
     assert_eq!(value, "1");
-    assert!(matches!(&table.rows[1].cells[1].inlines[0], Inline::Text(run) if run.style.bold));
+    assert!(matches!(&paragraph_inlines(&table.rows[1].cells[1].blocks[0])[0], Inline::Text(run) if run.style.bold));
 }
 
 #[test]
-fn table_cells_flatten_nested_content() {
+fn table_cells_keep_their_blocks() {
     let body = parsed("<table><tr><td><ul><li>uno</li><li>due</li></ul></td><td>x</td></tr></table>");
     let Block::Table(table) = &body.blocks[0] else {
         panic!("not a table: {:?}", body.blocks[0]);
     };
     let cell = &table.rows[0].cells[0];
-    assert_eq!(cell.inlines.iter().map(Inline::plain_text).collect::<String>(), "- uno\n- due");
+    assert_eq!(cell.blocks.len(), 1);
+    assert!(matches!(&cell.blocks[0], Block::List(list) if list.items.len() == 2));
+    assert_eq!(cell.blocks[0].plain_text(), "- uno\n- due");
+    assert_eq!(body.plain_text(), "- uno\n- due | x");
+}
+
+/// A newsletter is a two-column layout table whose cell holds another layout table. The nested
+/// table must stay a table: flattening it to `a | b` text is what collapses a real newsletter.
+#[test]
+fn nested_layout_tables_stay_tables() {
+    let html = concat!(
+        "<table role=\"presentation\" width=\"600\"><tr>",
+        "<td width=\"50%\" valign=\"top\"><h2>Notizie</h2><p>Sommario</p></td>",
+        "<td width=\"50%\" valign=\"top\">",
+        "<table role=\"presentation\" width=\"300\"><tr>",
+        "<td><img src=\"cid:logo@example.com\" alt=\"Logo\"></td>",
+        "<td><a href=\"https://example.com/leggi\">Leggi</a></td>",
+        "</tr></table>",
+        "</td></tr></table>"
+    );
+    let body = parsed(html);
+    let Block::Table(outer) = &body.blocks[0] else {
+        panic!("outer table missing: {:?}", body.blocks[0]);
+    };
+    assert_eq!(outer.rows.len(), 1);
+    let cells = &outer.rows[0].cells;
+    assert_eq!(cells.len(), 2, "the two-column layout was flattened: {cells:?}");
+    assert_eq!(cells[0].blocks.len(), 2);
+    assert_eq!(cells[0].blocks[0].plain_text(), "Notizie");
+
+    let nested = cells[1].blocks.iter().find_map(|block| match block {
+        Block::Table(table) => Some(table),
+        _ => None,
+    });
+    let Some(nested) = nested else {
+        panic!("the nested layout table was flattened: {:?}", cells[1].blocks);
+    };
+    assert_eq!(nested.rows.len(), 1);
+    assert_eq!(nested.rows[0].cells.len(), 2);
+    // The nested cells keep their own inline content, image alt text and link included.
+    assert_eq!(nested.rows[0].cells[0].blocks[0].plain_text(), "Logo");
+    let inlines = collect_inlines(&body);
+    assert!(inlines.iter().any(|inline| matches!(inline, Inline::Image(image) if image.src == "cid:logo@example.com")));
+    assert!(inlines.iter().any(|inline| matches!(inline, Inline::Link(link) if link.href == "https://example.com/leggi")));
+    // Plain text still reads as rows of `a | b`, so copy and search do not regress.
+    assert_eq!(body.plain_text(), "Notizie\nSommario | Logo | Leggi <https://example.com/leggi>");
+}
+
+#[test]
+fn cell_alignment_is_a_stored_hint() {
+    let body = parsed(
+        "<table><tr><td align=\"center\">centro</td><td align=\"RIGHT\">destra</td><td align=\"left\">sinistra</td><td>niente</td><td align=\"justify\">giustificato</td></tr></table>",
+    );
+    let Block::Table(table) = &body.blocks[0] else {
+        panic!("not a table: {:?}", body.blocks[0]);
+    };
+    let aligns: Vec<CellAlign> = table.rows[0].cells.iter().map(|cell| cell.align).collect();
+    assert_eq!(
+        aligns,
+        [CellAlign::Center, CellAlign::Right, CellAlign::Left, CellAlign::Default, CellAlign::Default],
+        "an unusable align value must fall back to the default"
+    );
+    assert_eq!(CellAlign::default(), CellAlign::Default);
+    // The hint never leaks into the text and never becomes a styling decision here.
+    assert_eq!(body.plain_text(), "centro | destra | sinistra | niente | giustificato");
+}
+
+#[test]
+fn deeply_nested_tables_are_bounded() {
+    let depth = 200;
+    let html = format!("{}x{}", "<table><tr><td>".repeat(depth), "</td></tr></table>".repeat(depth));
+    let body = parsed(&html);
+    assert!(body.truncated, "depth overflow must be flagged");
+    assert!(body.plain_text().contains('x'));
+    assert!(visible_chars(&body.blocks) <= MAX_TEXT_CHARS);
 }
 
 #[test]
@@ -615,4 +689,30 @@ fn generated_fragments_stay_bounded_and_inert() {
         assert!(!text.to_ascii_lowercase().contains("<script"), "script survived in {raw:?}");
         assert!(!text.contains("javascript:"), "javascript URL survived in {raw:?}");
     }
+}
+
+#[test]
+fn only_the_three_table_alignment_values_survive() {
+    let raw = "<table><tr>\
+        <td align=\"center\">uno</td>\
+        <td align=\"RIGHT\" style=\"text-align:left\">due</td>\
+        <td align=\"justify\">tre</td>\
+        <td align=\"center; background:url(x)\">quattro</td>\
+        </tr></table>";
+    let sanitized = sanitize_html(raw, 64 * 1024);
+    assert!(!sanitized.failed);
+    assert!(sanitized.html.contains("align=\"center\""), "a centred cell lost its hint: {}", sanitized.html);
+    assert!(sanitized.html.contains("align=\"right\""), "the value is not normalised: {}", sanitized.html);
+    assert!(!sanitized.html.contains("justify"), "an unknown value survived: {}", sanitized.html);
+    assert!(!sanitized.html.contains("background"), "the attribute was not compared as a whole: {}", sanitized.html);
+    assert!(!sanitized.html.contains("style="), "style must stay stripped: {}", sanitized.html);
+
+    let BodyView::Blocks(body) = render_body(&sanitized.html) else {
+        panic!("the table fell back to text");
+    };
+    let Block::Table(table) = &body.blocks[0] else {
+        panic!("the table is gone: {:?}", body.blocks[0]);
+    };
+    let aligns: Vec<CellAlign> = table.rows[0].cells.iter().map(|cell| cell.align).collect();
+    assert_eq!(aligns, [CellAlign::Center, CellAlign::Right, CellAlign::Default, CellAlign::Default], "the hint did not reach the model");
 }
