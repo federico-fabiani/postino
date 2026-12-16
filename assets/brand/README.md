@@ -9,6 +9,10 @@ Original artwork by the Postino contributors, licensed like the code (MIT OR Apa
 | `postino-mark-mono.svg` | One-colour contexts: forest strokes on a transparent background |
 | `proposta-logo.svg` | The original sketch; kept for reference, not for production |
 
+`favicon.svg` at the repository root is a byte-identical copy of `postino-mark.svg`, so tools that
+look for a project favicon (OpenCode, editors, a future docs site) find the mark without a plugin or
+a local setting. `cargo xtask assets` fails if the two files diverge, so change both together.
+
 ## Rules
 
 - Minimum size: 24 px for the full mark; 16 px only for the mono version or when the cockade may

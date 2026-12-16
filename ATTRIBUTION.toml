@@ -51,6 +51,16 @@ sha256 = "c788f6496140fd925101137e77a3c271bb3ea8952bd7ff3e536de0a30e2197c7"
 usage = "Application and documentation mark on light surfaces"
 
 [[asset]]
+path = "favicon.svg"
+title = "Postino project icon"
+author = "Postino contributors"
+source = "original work"
+license = "MIT OR Apache-2.0"
+license_file = "LICENSE-MIT"
+sha256 = "c788f6496140fd925101137e77a3c271bb3ea8952bd7ff3e536de0a30e2197c7"
+usage = "Project icon at the repository root; byte-identical to assets/brand/postino-mark.svg so icon discovery in editors and web UIs finds it"
+
+[[asset]]
 path = "assets/brand/postino-mark-inverse.svg"
 title = "Postino mark, inverse"
 author = "Postino contributors"

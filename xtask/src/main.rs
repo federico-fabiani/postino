@@ -254,6 +254,14 @@ fn assets(write: bool) -> Result<()> {
         }
     }
 
+    // `favicon.svg` is the repository-root copy that icon discovery reads. Hashing it in the manifest
+    // catches an edited copy, but not an edited brand mark: check the pair directly.
+    let mark = std::fs::read("assets/brand/postino-mark.svg").context("reading assets/brand/postino-mark.svg")?;
+    let favicon = std::fs::read("favicon.svg").context("reading favicon.svg")?;
+    if mark != favicon {
+        bail!("favicon.svg must stay byte-identical to assets/brand/postino-mark.svg");
+    }
+
     for dependency in &manifest.dependency {
         if !LICENSES.contains(&dependency.license.as_str()) {
             bail!("dependency {}: licence {:?} is not on the allowlist", dependency.name, dependency.license);
