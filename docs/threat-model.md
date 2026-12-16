@@ -21,7 +21,7 @@
 | Adversary | Capability | Boundary |
 |---|---|---|
 | Network attacker | MITM, downgrade, DNS spoofing | TLS to IMAP/SMTP; certificate validation; no insecure fallback |
-| Malicious sender | Crafted MIME, HTML, links, attachments | MIME parser, sanitizer, sandboxed renderer, no scripts |
+| Malicious sender | Crafted MIME, HTML, links, attachments | MIME parser, bounded block walker, sandboxed renderer, no scripts, no network |
 | Local thief | Reads disk, backups, swap | Encrypted DB, encrypted blobs, keyring-held key |
 | Malicious local process | Same user, tries the daemon pipe | Per-user pipe, per-launch token, owner-only token file |
 | Malicious agent / MCP client | Calls tools, composes, sends | Explicit send opt-in policy, dry-run, rate limits, audit log, no network listener |
@@ -65,13 +65,19 @@
   capped. `message/rfc822` parts are not expanded. Malformed structure is repaired and recorded as
   warnings. A deterministic mutation corpus runs in `cargo xtask ci`
   (`crates/mime/tests/no_panic.rs`); `fuzz/` adds libFuzzer targets for `parse`, the HTML
-  sanitizer/text converter, PGP/MIME structure detection and `.ics` parsing. The security workflow
+  sanitizer/text converter, the block walker (`render_body`, which now reads raw markup), PGP/MIME
+  structure detection and `.ics` parsing. The security workflow
   runs each target for 120 s on Linux and as a smoke job on Windows with MSVC AddressSanitizer; local
   Windows runs use `fuzz/run-windows.ps1`. A 120 s run is a smoke gate, not a proof.
-- HTML (`postino-mime`, P4a): ammonia allowlist, no `<script>`, `<iframe>`, forms, SVG/MathML,
-  `style`, `class`/`id` or `on*`; `javascript:`, `vbscript:`, `data:`, `file:`, relative and
-  protocol-relative URLs never survive. Remote images are removed and `http`/`https` sources are
-  counted; `cid:` images survive. CSS is unsupported, not partially sanitized.
+- HTML (`postino-mime`, P4a; unchanged by ADR-0010): the stored body is the sender's markup as it
+  arrived, so nothing is removed at ingestion and the defence is downstream. `render_body` and
+  `html_to_text` are bounded pure Rust that never resolves a URL, never fetches and never opens a
+  window; they skip the content of `script`, `style`, `noscript`, `template`, `svg`, `head`, `iframe`
+  and `object`, copy no tag or `on*` handler, paint a remote image as its alt text only, and open
+  nothing: a link goes through the app's confirmation gate. Both are fuzz targets. Until the
+  sandboxed renderer lands (ADR-0009), the egui block view is the only HTML surface, and it never
+  touches the network; the MCP `postino://message/{id}/html` resource serves the stored markup as
+  `text/plain` precisely so no client renders it.
 - Links: show the destination, warn on punycode/IDN homographs, never auto-open.
 - Gmail labels: `X-GM-LABELS` is read only when `X-GM-EXT-1` is advertised, at most 256 labels per
   envelope, 64 mapped labels per message and 200 label rows in total. System `\` labels never become
@@ -107,9 +113,9 @@
   64 MiB. Attachment names come from the server, are sanitized by the MIME parser before they become
   row data, and are reduced to printable text and 80 characters before they enter a warning. Sync
   opens no file and never launches a viewer: an attachment is bytes in the encrypted blob store
-  until the user asks for it. Message bodies are parsed with the sync limits, HTML is sanitized on
-  receipt and remote images are removed, and a malformed message becomes a warning rather than a
-  failed run. The status record (`meta` key `sync_status:<account_id>`) carries counts and a fixed
+  until the user asks for it. Message bodies are parsed with the sync limits, the HTML part is stored as it
+  arrived with its remote references counted, and a malformed message becomes a warning rather than
+  a failed run. The status record (`meta` key `sync_status:<account_id>`) carries counts and a fixed
   failure sentence, never a server name, an address, a credential or message content; the typed
   `SyncError` returned to the caller may name the host, exactly as a session error does. Logs carry
   account and folder ids and counts, never subjects, addresses or bodies.
@@ -125,8 +131,8 @@
 - HTML composition (P13h) accepts only the Markdown-like source, never raw HTML. The compiler caps
   the source at 1 MiB, emits inline CSS and presentation tables with no script, class, stylesheet,
   remote image or web font, and allows only absolute `http`/`https`/`mailto` links. The same blocks
-  produce the plain-text alternative; parser limits, the 1 MiB body cap and the sanitizer still
-  apply when the message comes back through IMAP.
+  produce the plain-text alternative; parser limits and the 1 MiB body cap still apply when the
+  message comes back through IMAP, and the returned markup is treated like any received body.
 - Multiple senders (P13i) are local metadata, not credentials: at most 10 per account in encrypted
   `meta`, with a validated display name, address and ≤ 4 KiB signature. The account address is
   reserved, duplicate addresses are refused, and deleting an identity never rewrites existing drafts.
@@ -135,10 +141,10 @@
   never bypasses SMTP policy and a rejection is shown to the user.
 - `.eml` import/export (P13f) bounds the base64 string and decodes at most 10 MiB (so the encoded
   file stays inside the 16 MiB daemon frame), then feeds the
-  bytes through the same MIME parser, sanitizer and attachment bounds as a server fetch. Import writes
+  bytes through the same MIME parser and attachment bounds as a server fetch. Import writes
   to a per-account local **Import** folder and never treats a duplicate Message-ID as a move, so a
   hostile file cannot relocate cached mail. Export returns exact retained v9 bytes or a reconstruction
-  from stored sanitized content; the app writes the chosen path through the injected file saver and
+  from stored content; the app writes the chosen path through the injected file saver and
   never opens the result, and no operation executes an imported file.
 - `.mbox` import/export (P13g) applies the same 10 MiB transport bound before splitting and accepts a
   separator only when it names a plausible date and the following block has at least two headers, so
@@ -384,7 +390,7 @@ crash-dump entry above.
   no sidecar file and no plaintext copy. `VACUUM` is forbidden because FTS keys on `messages.rowid`.
 - **Contentless index.** The index stores terms, not content; snippets are computed in Rust from the
   plain `body_text` row, are capped at 240 characters and strip bidi/format controls so a hostile
-  subject or body cannot spoof the row order. `body_html` is never read by search, so a sanitizer bug
+  subject or body cannot spoof the row order. `body_html` is never read by search, so a parser bug
   cannot be re-opened through a search result.
 - **Bound, escaped MATCH.** Core quotes every value as an FTS5 phrase (doubling `"`) and the store binds
   it as `MATCH ?`; label/folder names resolve to local ids in core and folder names are resolved inside

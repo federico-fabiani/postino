@@ -4,11 +4,14 @@
 > search-batch scheduler and the local JSON-RPC IPC (P10a1); the desktop app is a daemon client with
 > reconnect and preserved view state (P10a2); the tray, autostart and notifications shipped in P10b1,
 > and the app's daemon-brokered settings, close-to-tray and activation in P10b2. M5 and M6 are the
-> current work, with P13j (search autocomplete) as the latest merged phase.
-> **Last reviewed:** 2026-11-04
-> **Last updated:** 2026-11-04
-> **Change:** P13j added relative dates, `is:favourite`, the search completion popover and recipient
-> autocomplete from local history; the header now names it as the newest phase.
+> current work, with P13j (search autocomplete) as the latest merged phase. M7 is the field list
+> gathered on 2026-11-09 from the MailCraft threads: candidates, not a commitment.
+> **Last reviewed:** 2026-11-09
+> **Last updated:** 2026-11-09
+> **Change:** M7 added from `storytold/artcraft#2177` and the `ZIDAN44/mailcraft` issue tracker:
+> HTML rendering, message source, sender check, per-account sync policy, Linux/macOS packaging with
+> update, catalogs, print, signature media, paste files, keyword labels, server search. Exchange,
+> calendar/contacts, PST, S/MIME and reactions moved to a later track with the reason next to each.
 >
 > M0, the U0 UI foundation and M1-M4 are done: the store, MIME, blobs, IMAP, sync, accounts and
 > onboarding are real, the app reads and syncs a real mailbox from the encrypted cache, SMTP with the
@@ -217,7 +220,9 @@ interaction model before real mail makes them expensive to change. Full spec:
 
 ## M5 — make it professional
 
-- [x] `BodyRenderer` with the sanitized subset (P11a1/P11a2); optional sandboxed webview backend is P11b.
+- [x] `BodyRenderer` with the bounded block subset (P11a1/P11a2), now reading the stored markup as
+      it arrived (ADR-0010) and keeping nested layout tables and `align`; P15a decides whether the
+      optional sandboxed webview (P11b) or a native engine is what renders real HTML.
 - [ ] Block composer and advanced HTML/Tailwind mode in the editor; the current preview renders the
       compiler output but the editor itself stays a Markdown-like text field.
 - [x] Email-safe HTML compiler (P13h): tables and inline CSS, matching plain-text alternative, source
@@ -266,11 +271,85 @@ interaction model before real mail makes them expensive to change. Full spec:
 - [ ] Signing (external certificate), clean-VM verification, DMG/AppImage/deb/rpm. An unsigned
       per-user MSI and portable ZIP are built from a clean stamped release; the MSI installs and
       uninstalls on the development host, while Authenticode, a fresh VM, upgrade and the other
-      platforms are still pending.
+      platforms are still pending. The packaging and update path is P15e.
 - [x] Standalone fuzz targets for MIME/HTML/PGP/calendar and `cargo-deny` security CI (P12f).
 - [x] Full security review against `docs/threat-model.md` (two read-only audits, no blocker).
 - [ ] Verify: clean install on a fresh VM; agent sends a dry-run and a real message; offline
       restore from backup.
+
+## M7 — the field list (candidates)
+
+Read on 2026-11-09: [storytold/artcraft#2177](https://github.com/storytold/artcraft/issues/2177)
+and the [ZIDAN44/mailcraft issues](https://github.com/ZIDAN44/mailcraft/issues). They record what
+people asked a daily-driver client for and Postino does not answer yet. The order is the expected
+impact on someone who would otherwise use Outlook or Thunderbird; none of it is scheduled into
+M5/M6, and each item ends with its own demo, operation and test.
+
+- [ ] **P15a — render real HTML mail.** *Ingestion half done:* the stored body is the sender's
+      markup (ADR-0010), nested layout tables stay tables and `td`/`th` `align` is honoured, so the
+      loss is now the renderer, not the data. *Open:* choose between a native CSS engine and the
+      sandboxed webview (ADR-0009 recommends the webview, feature-gated in `postino-app`), rewrite
+      every `img` to a local scheme, add the per-message "carica immagini" consent with an encrypted
+      blob cache, then render inline styles, floats, `@media` and fixed-width blocks. The upstream
+      Blitz/Stylo prototype shows the bar. Verify: the 20-newsletter corpus renders in the shell, no
+      remote request without consent, and a hostile fixture stays inert.
+- [ ] **P15b — message source.** A read-only `message_source` operation that returns the retained raw
+      bytes when the row has them, or the rebuilt header block plus the stored MIME structure, with a
+      "Mostra sorgente" action in the reading pane. `message_export` rebuilds a valid RFC 5322 file,
+      which is not what a person checking a suspicious header needs.
+- [ ] **P15c — sender check.** Show the address when the sender is not in the local correspondents,
+      warn when a known person's display name arrives from an unrelated address, flag a look-alike
+      domain, and offer an "External" tag for domains outside the account's own. All local, no
+      directory service, no telemetry.
+- [ ] **P15d — per-account sync policy.** A body window ("last N days full, older headers only"), an
+      online-only mode that caches nothing, and a per-account interval in `daemon.json`. Today the
+      daemon syncs every body and the interval is a launch argument. This is what keeps a 200k
+      mailbox small and makes a portable install possible.
+- [ ] **P15e — Linux and macOS packaging with update.** AppImage/deb/rpm (Flatpak later), then DMG,
+      and `update_install` extended beyond the MSI behind the same SHA-256 gate. Linux is a supported
+      runtime host now, so this is the shortest path to an installable product.
+- [ ] **P15f — catalogs and locale.** Extract the UI strings, ship English next to Italian, add a
+      date/time format preference (24 h vs 12 h, date order) and the skeleton for RTL.
+- [ ] **P15g — print and save as PDF.** Print the reading pane and one message to PDF through the
+      same renderer, attachments excluded by default.
+- [ ] **P15h — signatures with media.** Small images and a constrained HTML signature per identity,
+      inside deliberately raised limits; today a signature is plain text capped at 4 KiB.
+- [ ] **P15i — open an `.eml` as a message.** `message_import` already stores one; add "Open" that
+      previews it without writing to a folder. `.msg` stays out unless a real need appears.
+- [ ] **P15j — paste files into the composer.** Ctrl+V of files and images alongside the current
+      picker and drag-and-drop intake.
+- [ ] **P15k — labels as IMAP keywords.** Map local labels to `$labelN`/keywords where the server
+      advertises them, so Thunderbird and SOGo see the same tags; Gmail keeps `X-GM-LABELS`.
+- [ ] **P15l — optional server-side search.** Fall back to IMAP `SEARCH` for a cold index, for a
+      folder never synced, and for ranges the local grammar does not cover. Local FTS stays the
+      default and the only path that works offline.
+- [ ] **P15m — Linux desktop integration.** New-mail notifications through the XDG portal or
+      `org.freedesktop.Notifications`, and an indicator where the desktop provides one
+      (StatusNotifierItem), behind the existing `Notifier`/`Tray` seams. Today both are Windows-only,
+      so a Linux user gets no notice when mail arrives.
+- [ ] **P15n — sender identity in the reading pane.** Today the pane shows a name and an address,
+      nothing else. Add a bounded circle: initials over a stable colour derived from the address as
+      the local default, a photo when the message carries one in a header we can verify, and — only
+      behind an explicit setting and a new ADR that amends the "no remote destination" rule — BIMI
+      (DNS over the user's resolver) and Gravatar (hashed address to `gravatar.com`). No directory
+      and no local override until there is an address book. Verify: offline fallback always paints,
+      an unknown sender never leaks a lookup, and the headless render covers all three sources.
+- [ ] Verify: every item above lands with an operation, a CLI and MCP path where it makes sense, a
+      headless render or protocol test, and a line in the scorecard.
+
+### Later track
+
+Out of the current arc, not forgotten; each needs a provider, a customer or a second product.
+
+- **Exchange, Graph and EWS** (#1, #9, #55): EWS is retired in 2027 and Graph needs an app
+  registration and a real tenant, while on-prem Grommunio/Exchange still speaks EWS. A track of its
+  own, not a feature.
+- **Calendar and contacts** (CalDAV/CardDAV, #7, #33): a second application with its own sync and
+  invitation story; P12d already parses invites.
+- **PST and MSG import** (#38, #56), **GAL/LDAP** (#55), **notes** (#1).
+- **S/MIME** (#6): after the PGP path, with certificates, revocation and smartcards.
+- **Reactions** (#39): no IMAP standard; local-only or vendor-specific, so it needs a decision
+  before code.
 
 ## Not planned
 
@@ -278,4 +357,6 @@ interaction model before real mail makes them expensive to change. Full spec:
 - Recipient-visible avatars without BIMI.
 - Auto-reply or auto-forward while the daemon is not running.
 - A web app as the primary product.
+- Built-in AI, cloud sync or analytics: the Craft suite's own weakest point for enterprise buyers,
+  and the opposite of this project's privacy rule.
 - Blue or violet as the brand accent.

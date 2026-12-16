@@ -29,6 +29,24 @@
 
   Without `MAKEFLAGS`, `openssl-src` builds serially on Windows: ~14 min cold instead of ~4.5 min.
   Warm builds are seconds. See `docs/store-spike.md`.
+- On Linux (tested on Fedora 44) use the distribution toolchain; no `rustup` and no
+  `rust-toolchain.toml`:
+
+  ```sh
+  sudo dnf install rust cargo rustfmt clippy gcc make perl pkgconf-pkg-config
+  cargo xtask ci
+  ```
+
+  `rustfmt` and `clippy` are separate Fedora packages and must match `rustc`; `gcc`, `make` and
+  `perl` build the vendored SQLCipher and OpenSSL. The shell runs on Wayland and X11, and
+  `--screenshot` works. The keyring is the freedesktop Secret Service (see §3.1), so the store,
+  the daemon and accounts run on real data; a locked wallet (KWallet, GNOME Keyring, KeePassXC)
+  shows the desktop unlock prompt; from SSH or a headless shell that prompt cannot be answered and
+  the call waits, so unlock the wallet in the desktop session first. For an isolated run, start
+  `gnome-keyring-daemon` inside
+  `dbus-run-session` (test-only package `gnome-keyring`). Tray and notifications are Windows-only;
+  autostart is an XDG entry. `installer/*.ps1` and `fuzz/run-windows.ps1` are Windows-only and the
+  Linux security job runs the fuzz targets directly.
 - No Node, no npm, no browser build in M0.
 
 ## 2. Commands
@@ -36,7 +54,7 @@
 ```sh
 cargo run -p postino-app                      # desktop shell, default encrypted store
 cargo run -p postino-app -- --demo            # synthetic mailbox, labelled in the status bar
-cargo run -p postino-app -- --store D:\tmp\mail.db
+cargo run -p postino-app -- --store mail.db
 cargo run -p postino-cli -- --demo info
 cargo run -p postino-cli -- --demo tools
 cargo run -p postino-cli -- --demo mcp        # stdio MCP server
@@ -77,9 +95,12 @@ bytes created on first use and kept in the OS keyring under service `postino`, u
 key is never printed, logged or written to disk by Postino; a different scope or a different key
 cannot read the file. The keyring is the only secret seam (store key and `account:<id>:imap`
 credentials), and tests never touch it: every store test uses a random `StoreKey` over a temp
-directory. **Windows Credential Manager is the only native keyring backend in this build**; on macOS
-and Linux the platform seam returns `PlatformError::Unsupported` until native keychains land with
-packaging.
+directory. The native backends are Windows Credential Manager and, on Linux, the freedesktop Secret
+Service (`zbus-secret-service-keyring-store`, ADR-0008); macOS returns
+`PlatformError::Unsupported` until a native backend lands. On Linux secrets are `b64:` base64 text
+because KWallet only accepts UTF-8; `encode_secret`/`decode_secret` in `crates/platform` are the
+only code that knows this. A locked wallet makes the first call wait for the desktop unlock prompt;
+there is no plaintext fallback.
 
 What is persisted today: accounts and their servers, folders with their cached counts, messages with
 recipients, bodies, flags, labels and threading headers, attachment metadata, labels, message/label

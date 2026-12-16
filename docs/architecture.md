@@ -9,7 +9,7 @@
 > with preview, idempotent runs, undo and forwarding through P7 (P9c) + PGP key storage and schema v8
 > (P12c1) + exact PGP/MIME raw retention and schema v9 (P12c2a) + PGP/MIME verify/decrypt/send and the
 > app surface (P12c2b/P12c2c) + the daemon, IPC and its clients (P10a1/P10a2) + tray, autostart and
-> notifications (P10b1/P10b2) + the sanitized block renderer (P11a1/P11a2) + Gmail OAuth (P12a),
+> notifications (P10b1/P10b2) + the bounded block renderer (P11a1/P11a2) + Gmail OAuth (P12a),
 > invitations (P12d), packaging source (P12e) and fuzz/security CI (P12f) + P13a-P13i.
 > **Last updated:** 2026-11-04 ·
 > **Target:** a local-first, agent-first mail client that is fast on every desktop.
@@ -22,7 +22,7 @@ One Cargo workspace, edition 2024, Rust 1.98+:
 |---|---|
 | `crates/core` | Domain types, the engine (demo or store-backed), the operation registry and its JSON Schemas |
 | `crates/crypto` | HKDF-SHA256 subkeys and XChaCha20-Poly1305 sealing; the blob subkey (P4b) |
-| `crates/mime` | MIME parsing, HTML sanitization, HTML-to-text and RFC 5322 serialization (P4a) |
+| `crates/mime` | MIME parsing, HTML-to-text, the bounded block walker and RFC 5322 serialization (P4a) |
 | `crates/net` | IMAP4rev1 client (P5a) and SMTP submission client (P7): TLS, bounds, typed errors |
 | `crates/platform` | OS seams: store key and account credentials in the OS keyring |
 | `crates/store` | SQLCipher schema v9, migrations, the repository, FTS5 search, the conversation cache, saved searches, local rules and their journal, the outbox journal, the encrypted blob store, PGP keys and PGP/MIME raw blobs (P3b, P4b, P6a, P6d, P7, P9a, P9b, P9c, P12c1, P12c2a) |
@@ -279,11 +279,14 @@ never reads the keyring, which is what lets its tests run with a random in-memor
 platform crate install `keyring_core::mock`, pass a temporary lock path and never touch the real
 vault or `%LOCALAPPDATA%\Postino`.
 
-**Platform note.** Windows Credential Manager is the only native keyring backend in this build
-(`windows-native-keyring-store`). On macOS and Linux `install_native_store` returns
+**Platform note.** The native keyring backends are Windows Credential Manager
+(`windows-native-keyring-store`) and, on Linux, the freedesktop Secret Service
+(`zbus-secret-service-keyring-store`, ADR-0008); on macOS `install_native_store` returns
 `PlatformError::Unsupported`: the store key and every account credential fail closed at the seam,
-there is no weaker file fallback, and there is no platform-equivalent default store yet. Native
-macOS/Linux keychains land with the packaging milestone. `postino-platform` owns both scopes:
+there is no weaker file fallback, and there is no macOS default store yet. The macOS keychain lands
+with the packaging milestone. On Linux secrets are `b64:` base64 text (KWallet accepts only UTF-8);
+`encode_secret`/`decode_secret` are the only code that knows this, and a value without the marker is
+read verbatim. `postino-platform` owns both scopes:
 `default` for the store key, `account:<id>:imap` for an IMAP credential and `account:<id>:smtp` for an
 optional separate submission credential.
 
@@ -400,7 +403,7 @@ P9b (§4.12); local rules landed in P9c (§4.13).
 store or database. The engine still returns demo bodies until P4b wires `parse` into the repository.
 
 ```
-raw bytes ──▶ parse (bounds, mail-parser) ──▶ Headers + body parts ──▶ sanitize HTML (ammonia)
+raw bytes ──▶ parse (bounds, mail-parser) ──▶ Headers + body parts ──▶ stored HTML as received
                                                                   └──▶ html_to_text alternative
 OutgoingMessage ──▶ validate headers ──▶ deterministic boundaries ──▶ RFC 5322 bytes + envelope
 ```
@@ -413,13 +416,16 @@ address fields, `text`, sanitized `html`, warnings, `remote_images_blocked` and 
 `message/rfc822` parts stay metadata-only. Bodies and attachments are disjoint: a part chosen as a
 body is never repeated as an attachment.
 
-**Sanitization.** `ParsedMessage::html` is always ammonia allowlist output. Remote images are
-removed; `http`/`https` sources are counted, `cid:` images survive with their `Content-ID`, and
-`javascript:`, `data:`, `vbscript:`, `file:`, relative and protocol-relative URLs never survive.
-CSS is not supported at all: this crate is the seam, not a second sanitizer. `html_to_text` is
-public and gives the plain alternative when a message has only HTML. P6d carries
-`remote_images_blocked` through sync into `messages.remote_images`; the count is metadata, not
-content, and the sanitized HTML never keeps a reference from which it could be re-derived.
+**Unchanged HTML.** `ParsedMessage::html` is the decoded part exactly as it arrived, cut only at
+`max_html_bytes` on a character boundary (ADR-0010). Nothing is rewritten: attributes, `style`,
+table `width`/`bgcolor`/`colspan`, `<style>` blocks and remote `img` sources all stay. The
+`remote_images_blocked` count still tells sync and the reading pane that a message wants to reach
+the network, but it is a measurement, not a filter: the reference is still in the stored bytes.
+`sanitize_html` (ammonia) is retired from ingestion; it survives one release for the legacy tests
+and its fuzz target, and is deleted once `render_body` carries the same fuzzing. `html_to_text` is
+public and gives the plain alternative when a message has only HTML; both walkers skip the content
+of `script`, `style`, `noscript`, `template`, `svg`, `head`, `iframe` and `object`, so code and CSS
+never become visible text. A sandboxed renderer, not this crate, is the defence against markup.
 
 **Serialization.** `serialize(&OutgoingMessage)` owns header folding, RFC 2047 B-encoding,
 quoted-printable, base64, RFC 2231 continuations, deterministic boundaries from a content hash and
@@ -1686,14 +1692,22 @@ pub trait BodyRenderer {
 ```
 
 - **M0-M4:** a `TextBodyRenderer`; the reading pane showed the stored plain-text alternative.
-- **Shipped (P11a1/P11a2):** a bounded, sanitized block model rendered in egui — paragraphs,
-  headings, emphasis/strong/code, lists, quotes, simple tables, links and `cid:` alt text as text —
-  with the text fallback kept for damaged, empty or oversized bodies. Remote images stay blocked and
-  are counted.
+- **Ingestion (ADR-0010):** the stored body is the sender's markup, not an allowlisted subset. The
+  block model therefore reads hostile input, and the guarantee moved to the consumer: it never
+  resolves a URL, never fetches and never opens a window, and both walkers skip the content of
+  `script`, `style`, `noscript`, `template`, `svg`, `head`, `iframe` and `object`.
+- **Shipped (P11a1/P11a2):** a bounded block model rendered in egui — paragraphs, headings,
+  emphasis/strong/code, lists, quotes, simple tables incl. nested layout tables, links and `cid:` alt
+  text as text — with the text fallback kept for damaged, empty or oversized bodies. A remote image
+  is painted as its alt text and anything `http(s)` in it is only a stored count. A table cell keeps
+  its own block list, so a layout table nested inside a cell stays a table instead of collapsing to
+  `a | b` text, and the legacy `align` attribute of `td`/`th` is read off the tag as a `CellAlign`
+  hint the shell honours (`style` is never interpreted).
 - **P11b (open):** an optional `WebviewBodyRenderer` behind a feature flag. It uses the OS webview
   (WebView2 / WKWebView / WebKitGTK) in a dedicated, sandboxed surface: no JavaScript, no
-  application IPC, a strict CSP, remote content blocked, and a custom protocol for local
-  attachments. The rest of the app stays egui.
+  application IPC, a strict CSP, no navigation, every `img` rewritten to a local scheme before load
+  and fetched only after a per-message consent, and a custom protocol for local attachments. The
+  rest of the app stays egui. ADR-0009 records the choice and its conditions.
 - **Planned (M5):** the composer gains two modes, **base** (block editor: paragraph, heading, list,
   quote, divider, image, button, signature) and **advanced** (HTML source with a constrained Tailwind
   subset, linting and live preview). Both compile to table-based, inline-styled, email-safe HTML with a
@@ -1712,8 +1726,9 @@ ADR-0001.
 - Credentials in the OS keyring; OAuth2 PKCE with a loopback redirect for providers that require it.
 - Store encrypted at rest: SQLCipher for the database, XChaCha20-Poly1305 under an HKDF subkey for
   attachment blobs; the key is generated on first run and kept in the keyring.
-- HTML sanitized with an allowlist; remote images and tracking pixels blocked by default; no
-  scripts.
+- HTML stored as received and never trusted downstream; no script ever executes, no remote
+  fetch happens without a per-message consent, and untrusted mail renders in a sandbox with no
+  application IPC and no navigation (ADR-0010).
 - Header injection rejected at compose time (no CR/LF in addresses or subjects).
 - Attachment names sanitized; traversal, zip bombs, decompression bombs and oversized MIME parts
   bounded.
@@ -1784,3 +1799,5 @@ mutation corpus so `cargo xtask ci` stays fast.
 | 2026-10-28 | minor | P13g: `folder_export_mbox`/`folder_import_mbox` add bounded Thunderbird-style mbox transfer; the splitter validates every separator against the following header before any folder is created, removes one mboxrd quote layer, imports into a named local folder through the ordinary ingest path, reports skip counts and keeps the same 10 MiB daemon-frame bound |
 | 2026-10-28 | minor | P13h: `draft_save.body_format` compiles the Markdown-like source into table-based HTML with inline CSS and a matching text alternative; the composer toggles plain/HTML and previews the exact output, the engine recompiles compiler-owned drafts at send time, raw HTML is never accepted and the source is capped at 1 MiB |
 | 2026-10-28 | minor | P13i: up to 10 alternative From senders per account live in encrypted `meta` (index + row per identity, no schema migration); `identities_list`/`identity_create`/`identity_update`/`identity_delete`, `draft_save.from`, a composer **Da** picker with signature swap, Settings management, and a send-time check that the draft From is the account or a current identity |
+| 2026-11-10 | major | ADR-0010: ingestion stores the HTML part exactly as it arrived (bounded, char-boundary cut) and counts `remote_images` instead of filtering; `html_to_text` and `render_body` share a non-text skip list, the block model reads hostile markup, `sanitize_html` leaves the ingestion path and a new `html_blocks` fuzz target covers the walkers; `.eml`/`.mbox` export, MCP `message/{id}/html` (`text/plain`) and the PGP decrypt path stop claiming sanitized output |
+| 2026-11-10 | minor | reading pane: a table cell keeps its own block list (nested layout tables stay tables) and `td`/`th` `align` is a stored `CellAlign` hint; image attachments get a 40 pt thumbnail in the attachment strip (≤ 2 MiB, ≤ 8 per message, cached per message, paperclip on any failure) opening the existing preview; the composer's `preview`, `return_focus` and `focus_pending` move into `ComposerState` |

@@ -149,7 +149,7 @@ MCP      ─┘
   `http(s)`/`mailto` only, and the output carries no script, class, stylesheet, remote image or web
   font.
 - **`.eml` export/import (P13f).** `message_export` returns an RFC 5322 file: the exact retained v9
-  bytes for signed/encrypted mail, otherwise a reconstruction from the stored sanitized body and
+  bytes for signed/encrypted mail, otherwise a reconstruction from the stored body and
   attachments and threading headers. `message_import` runs a chosen file through the same MIME and
   attachment bounds as a server fetch and stores it read in the account's local **Import** folder;
   importing a copy never moves or overwrites an existing message with the same Message-ID. Files are
@@ -219,11 +219,11 @@ MCP      ─┘
   transaction and keeps store errors categorised; the desktop app boots on the store, with `--demo`
   as the synthetic fallback.
 - The M1 MIME foundation as a crate (`postino-mime`, P4a): bounded RFC 5322/2045 parsing with
-  recorded warnings, an allowlist HTML sanitizer that removes remote images (counting the
-  `http`/`https` ones), HTML-to-text, and deterministic RFC 5322 serialization with header-injection
-  guards and `Bcc` kept in the envelope. It is wired into sync and the engine; the desktop reading
-  pane renders the sanitized block model and reports the stored blocked-image count without loading
-  anything.
+  recorded warnings, the HTML part stored exactly as it arrived plus a count of its `http`/`https`
+  images, HTML-to-text, a bounded block walker, and deterministic RFC 5322 serialization with
+  header-injection guards and `Bcc` kept in the envelope. It is wired into sync and the engine; the
+  desktop reading pane renders the block model and reports the stored remote-image count without
+  loading anything.
 - Encrypted attachment bytes (P4b): `postino-crypto` derives an HKDF-SHA256 `blob` subkey from the
   store key and seals bytes with XChaCha20-Poly1305; `postino-store` keeps each distinct attachment
   content once under `<db file>.blobs/<xx>/<hash>.blob` (BLAKE3 name, zstd only when it helps,
@@ -348,7 +348,9 @@ Everything below the UI is headless and has no egui dependency.
 
 ## Quick start
 
-Requires Rust 1.98 or newer.
+Requires Rust 1.98 or newer. On Fedora, the distribution packages are enough:
+`sudo dnf install rust cargo rustfmt clippy gcc make perl pkgconf-pkg-config` (`rustfmt` and
+`clippy` are separate packages; `gcc`, `make` and `perl` build the vendored SQLCipher and OpenSSL).
 
 ```sh
 # Desktop app (demo mailbox)
@@ -415,10 +417,11 @@ cargo run -p postino-cli -- account remove acc_0123456789abcdef --yes
 The app is `postino-app`; the command is `postino`. The product name stays Postino.
 
 Without `--store` and without `--demo`, the CLI uses the default encrypted store at
-`%LOCALAPPDATA%\Postino\mail.db` on Windows and takes the key from the OS keyring (service
-`postino`, scope `default`). **Windows is the only keyring backend in this build**: macOS and Linux
-fail at the `postino-platform` seam with `PlatformError::Unsupported` until their native keychains
-land with packaging, so there is no platform-equivalent default store yet. `--store` picks another
+`%LOCALAPPDATA%\Postino\mail.db` on Windows and `~/.local/share/Postino/mail.db` on Linux, and takes
+the key from the OS keyring (service `postino`, scope `default`). The keyring backends are Windows
+Credential Manager and, on Linux, the freedesktop Secret Service (KWallet, GNOME Keyring or
+KeePassXC); macOS still fails at the `postino-platform` seam with `PlatformError::Unsupported`
+until a native backend lands, so there is no macOS default store yet. `--store` picks another
 SQLCipher database; `--demo` and `--store` are mutually exclusive. First-run key creation is
 serialised with `<app local data>/Postino/keyring.lock` and verified by reading the key back. An IMAP
 credential is stored under `account:<id>:imap` and an optional separate SMTP credential under
@@ -550,6 +553,28 @@ CRT (`+crt-static` in `.cargo/config.toml`), so a release needs no Visual C++ re
 no MinGW DLLs. Local development stays on GNU; `installer\Build-Package.ps1` refuses a target that
 does not match the host, so the two never mix in one package.
 
+### Linux note
+
+Linux is a supported development, test and runtime host: `cargo xtask ci` (fmt, clippy, tests,
+layers, assets, scorecard) passes on Fedora 44 with Rust 1.99 and the packages listed in Quick
+start. The desktop shell runs on Wayland and X11, `--screenshot <state> --out <path>` produces the
+same captures the Windows host does, and the encrypted store and the daemon run on real data.
+
+- **The keyring is the freedesktop Secret Service.** `postino-platform` connects through
+  `zbus-secret-service-keyring-store`; KWallet (`kdewallet`), GNOME Keyring and KeePassXC all work.
+  A locked wallet shows the desktop's own unlock prompt on the first keyring call; there is no
+  plaintext fallback. From SSH or a headless shell that prompt cannot be answered and the call
+  waits, so unlock the wallet in the desktop session first or use the isolated recipe below.
+  Secrets are stored as `b64:` base64 text because KWallet only accepts UTF-8
+  values; the bytes read back are identical.
+- **Autostart is an XDG entry** at `<config>/autostart/postino-daemon.desktop`. Deleting the file is
+  the whole rollback. The tray and desktop notifications remain Windows-only (ADR-0008), so the
+  daemon serves headless.
+- `installer/*.ps1` (packaging) and `fuzz/run-windows.ps1` are Windows-only. The security workflow
+  runs the same libFuzzer targets on Linux directly.
+- CI and this machine are tested against an isolated Secret Service (`dbus-run-session` with
+  `gnome-keyring-daemon --unlock`), never the real wallet of the person running the tests.
+
 ## Releases
 
 Releases are cut by the pipeline, never by hand:
@@ -581,10 +606,9 @@ Windows SmartScreen will warn on first run, and the checksum proves integrity, n
   fidelity without letting a browser engine into the rest of the app.
 - **Honest limits.** IMAP is the sync protocol; the server stays the source of truth. Avatars shown
   to recipients depend on BIMI or a signature, not on this client. Auto-reply and server-side
-  filters are provider features. The reading pane renders the sanitized block model and never loads
-  remote images. The MIME sanitizer removes remote images before storage
-  and counts them; sync stores that count, `message_get` exposes it and the pane names it in Italian,
-  never fetching or re-adding a URL. Compose attachments are real files in the encrypted store, not
+  filters are provider features. The reading pane renders the block model and never loads remote
+  content. Ingestion stores the markup as received and counts its `http`/`https` images; sync stores
+  that count, `message_get` exposes it and the pane names it in Italian, never fetching anything. Compose attachments are real files in the encrypted store, not
   inline images or HTML: the caps are 20 files, 25 MiB each and 25 MiB total, unknown extensions are
   labeled `application/octet-stream`, and the composer generates no thumbnail. The reading pane has
   a bounded text/image preview sheet; other types explain that only Save is available. The signature is plain

@@ -31,10 +31,10 @@ postino --store <path> mcp --compact --audit-log <path>
   a readable `isError` tool result** ("il daemon non è in esecuzione…"). MCP never starts a daemon
   implicitly and never opens a TCP port. The local reader is opened read-only.
 - Without `--demo` and `--store`, `postino mcp` targets the default encrypted store at
-  `%LOCALAPPDATA%\Postino\mail.db` on Windows. Windows Credential Manager is the only keyring backend
-  in this build; macOS and Linux fail at the platform seam until their native keychains land with
-  packaging, so there is no platform-equivalent default store yet. `--store` picks another database.
-  `--demo` stays synthetic and never touches the store.
+  `%LOCALAPPDATA%\Postino\mail.db` on Windows and `~/.local/share/Postino/mail.db` on Linux. The
+  keyring backends are Windows Credential Manager and the freedesktop Secret Service; macOS fails at
+  the platform seam until a native backend lands, so there is no macOS default store yet.
+  `--store` picks another database. `--demo` stays synthetic and never touches the store.
 - The process needs the store key from the OS keyring only when it reads the store locally. A daemon
   client needs the token file, not the key. Neither is ever printed.
 
@@ -78,7 +78,7 @@ agent can read the message and recover.
 | `folders_list` | yes | Folders with unread and total counts |
 | `messages_list` | yes | Message summaries, paginated; `label` alone spans every folder, `folder` narrows it |
 | `message_get` | yes | One message with body and attachments |
-| `message_export` | yes | One message as an RFC 5322 `.eml` in bounded base64 (10 MiB); byte-exact when the v9 raw blob was retained, otherwise reconstructed from sanitized text/HTML, threading headers and attachments |
+| `message_export` | yes | One message as an RFC 5322 `.eml` in bounded base64 (10 MiB); byte-exact when the v9 raw blob was retained, otherwise reconstructed from the stored text/HTML, threading headers and attachments |
 | `message_import` | no | Store one `.eml` (bounded base64, 10 MiB) in the account's local **Import** folder through the ordinary ingest path; a duplicate Message-ID never moves existing mail and the copy is marked read |
 | `folder_export_mbox` | yes | One folder as a Thunderbird-style mbox (bounded base64, 10 MiB); separator-looking body lines are quoted, exact/reconstructed message counts are reported |
 | `folder_import_mbox` | no | Split a bounded mbox (10 MiB, at most 2 000 messages) only after every separator and quoted `>From` line is validated; import into a named local folder through the ordinary ingest path, skipping failures with bounded warnings and never moving existing mail |
@@ -423,8 +423,9 @@ Templates:
 |---|---|
 | `postino://message/{id}` | `message_get` JSON: body, recipients and attachment metadata |
 | `postino://message/{id}/text` | Stored plain-text body |
-| `postino://message/{id}/html` | Sanitized HTML body; plain-text mail is wrapped in `<pre>` |
+| `postino://message/{id}/html` | Stored HTML body, exactly as received; served as `text/plain` |
 | `postino://thread/{id}` | `thread_get` JSON: one conversation and its summaries |
 
 A missing message or thread is `-32002`; a malformed id (including path-like or oversized values) is
-`-32602`. The HTML variant returns only the sanitizer's output, never a remote fetch or a script.
+`-32602`. The HTML variant returns the stored markup as `text/plain`: it is untrusted, keeps its remote
+references, and nothing may render or fetch it.

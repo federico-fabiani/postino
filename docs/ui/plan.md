@@ -614,7 +614,7 @@ Then M1 (IMAP/store) starts on a shell we do not have to rewrite.
 
 ### P6c Reading pane, attachments and settings — done
 
-- **Reading pane.** The stored sanitized fragment is rendered through the bounded P11a1 block model
+- **Reading pane.** The stored fragment is rendered through the bounded P11a1 block model
   (P11a2) under a quiet `Vista formattata` line: paragraphs, h1–h3, emphasis/strong/code, lists,
   blockquote, pre, basic tables, links and `cid:` alt text as text. Floats, media, forms, web fonts
   and background images are not rendered; nothing is fetched and no script runs. A fragment that is
@@ -702,11 +702,10 @@ Then M1 (IMAP/store) starts on a shell we do not have to rewrite.
   `postino-p6c-settings.png`, `-settings-dark.png`, `-settings-980.png` and
   `-settings-980-dark.png`. The P6b mailbox and offline images were regenerated for the single
   identity, the `N non letti` badge and the single Retry.
-- **Honest limits.** The pane renders only the stored sanitized block subset: no floats, media,
-  forms, web fonts or background images, and no URL is ever fetched. The MIME sanitizer removes
-  remote images before storage and counts
-  them; P6d carries that stored count through sync, so the pane names it without re-deriving it from
-  the sanitized HTML, which no longer contains the references. Save writes the exact bytes to the
+- **Honest limits.** The pane renders only the block subset: no floats, media, forms, web fonts or
+  background images, and no URL is ever fetched. Ingestion stores the markup as it arrived and counts
+  its `http`/`https` images; P6d carries that count through sync, so the pane names it without
+  re-deriving it from the markup. Save writes the exact bytes to the
   path the person chooses and never opens or executes the file; the extension warning is advisory.
   The chosen path is a local trust boundary: the app sanitizes the suggested name and re-classifies
   the chosen name, but does not canonicalize a symlink, reparse point or NTFS alternate data stream
@@ -723,12 +722,12 @@ Then M1 (IMAP/store) starts on a shell we do not have to rewrite.
   message transaction as the body, on insert and on a re-fetch. `message_get` exposes the field;
   `Message` defaults older JSON to `0`; a draft never accepts it.
 - **Reading pane.** The Italian line reads the message's stored count, not `body_html`, and appears
-  only above zero. No remote URL is fetched, logged or retained in the sanitized HTML; the count is
-  metadata, not content.
+  only above zero. No remote URL is fetched or logged; the stored markup keeps the reference and the
+  count is metadata, not content.
 - **Evidence.** Parser fixture with two remote images and one `cid:` image; sync → reopen → offline
   `message_get`; old-row default; singular/plural/absent headless render with no URL painted;
   980×600 light and dark layout with the remote line and the attachment strip. The screenshot
-  fixture is a stored-truth sanitized message with `remote_images = 1`; it contains no live tracker.
+  fixture is a stored-truth message with `remote_images = 1`; its markup contains no live tracker.
 
 ### P8 Compose depth, attachment bytes and signatures — done
 
