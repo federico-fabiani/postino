@@ -4341,7 +4341,7 @@ dependencies = [
 
 [[package]]
 name = "postino-app"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4373,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "postino-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4399,7 +4399,7 @@ dependencies = [
 
 [[package]]
 name = "postino-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4425,7 +4425,7 @@ dependencies = [
 
 [[package]]
 name = "postino-crypto"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chacha20poly1305",
  "getrandom 0.3.4",
@@ -4437,7 +4437,7 @@ dependencies = [
 
 [[package]]
 name = "postino-daemon"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4462,7 +4462,7 @@ dependencies = [
 
 [[package]]
 name = "postino-ipc"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "blake3",
  "getrandom 0.3.4",
@@ -4479,7 +4479,7 @@ dependencies = [
 
 [[package]]
 name = "postino-mime"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
@@ -4492,7 +4492,7 @@ dependencies = [
 
 [[package]]
 name = "postino-net"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4513,7 +4513,7 @@ dependencies = [
 
 [[package]]
 name = "postino-platform"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -4530,7 +4530,7 @@ dependencies = [
 
 [[package]]
 name = "postino-store"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "blake3",
  "fs4",
@@ -4548,7 +4548,7 @@ dependencies = [
 
 [[package]]
 name = "postino-sync"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "blake3",
  "log",
@@ -4566,7 +4566,7 @@ dependencies = [
 
 [[package]]
 name = "postino-testkit"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "postino-net",
@@ -6950,7 +6950,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "cargo_metadata",
