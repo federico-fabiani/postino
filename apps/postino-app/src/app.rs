@@ -459,13 +459,6 @@ pub struct PostinoApp {
     settings_dirty: bool,
     settings_saved_at: f64,
     composer: ComposerState,
-    /// The email-safe HTML preview sheet over the composer. It is display-only and rebuilds from
-    /// the source every frame.
-    composer_preview: bool,
-    /// The widget that owned the keyboard when the composer opened. Closing the modal returns
-    /// focus there instead of dropping the user on the shell with no focus at all.
-    composer_return_focus: Option<Id>,
-    composer_focus_pending: bool,
     /// The egui id of each visible message row, so `J`/`K` can move real keyboard focus and the
     /// truncation tooltips also work without a mouse.
     row_ids: BTreeMap<String, Id>,
@@ -1190,9 +1183,6 @@ impl PostinoApp {
             settings_dirty: false,
             settings_saved_at: 0.0,
             composer: ComposerState::closed(),
-            composer_preview: false,
-            composer_return_focus: None,
-            composer_focus_pending: false,
             row_ids: BTreeMap::new(),
             focus_selected_row: false,
             screenshot: None,
@@ -4323,9 +4313,9 @@ impl PostinoApp {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
-        if self.composer_preview {
+        if self.composer.preview {
             if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.composer_preview = false;
+                self.composer.preview = false;
                 ctx.memory_mut(|memory| memory.stop_text_input());
             }
             return;
@@ -4350,7 +4340,7 @@ impl PostinoApp {
             || self.reading.attachment_overwrite.is_some()
             || self.reading.attachment_preview.is_some()
             || self.pgp_prompt.is_some()
-            || self.composer_preview
+            || self.composer.preview
             || self.pgp_import.is_some()
             || self.pgp_delete.is_some()
             || self.template_editor.is_some()
@@ -6076,9 +6066,9 @@ impl PostinoApp {
         self.licences_dialog(ui);
         // The composer owns the keyboard while it is open. Capture the widget that had it before
         // the composer requests focus, so closing returns the user exactly where they were.
-        if self.composer.open && self.composer_focus_pending {
-            self.composer_return_focus = ui.ctx().memory(|memory| memory.focused());
-            self.composer_focus_pending = false;
+        if self.composer.open && self.composer.focus_pending {
+            self.composer.return_focus = ui.ctx().memory(|memory| memory.focused());
+            self.composer.focus_pending = false;
         }
         self.composer_window(ui);
         self.composer_preview_modal(ui);
@@ -6087,7 +6077,7 @@ impl PostinoApp {
         self.pgp_prompt_dialog(ui);
         if composer_was_open
             && !self.composer.open
-            && let Some(id) = self.composer_return_focus.take()
+            && let Some(id) = self.composer.return_focus.take()
         {
             ui.ctx().memory_mut(|memory| memory.request_focus(id));
         }
