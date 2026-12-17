@@ -2,7 +2,8 @@
 xtask = "run --package xtask --"
 
 # The release payload is built on the MSVC host with a static CRT: no Visual C++ redistributable
-# and no MinGW runtime DLLs travel with the three executables. Local development stays on the GNU
-# host (AGENTS.md section 7), where this target is never selected.
+# and no MinGW runtime DLLs travel with the three executables. Local Windows development stays on
+# the GNU host (AGENTS.md section 7), where this target is never selected; Linux builds are
+# unaffected because the block is scoped to this target triple.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

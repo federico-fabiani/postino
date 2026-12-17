@@ -14,10 +14,7 @@ impl PostinoApp {
             tray_available: true,
             tray_running: true,
         };
-        let autostart = background::AutostartView {
-            enabled: true,
-            command: Some(r"C:\Program Files\Postino\postino-daemon.exe --store C:\Users\me\AppData\Roaming\Postino\mail.db".to_owned()),
-        };
+        let autostart = background::AutostartView { enabled: true, command: Some("postino-daemon --store Postino/mail.db".to_owned()) };
         self.background_rows = Some(background::Rows::read(Ok(daemon), Ok(autostart)));
     }
     /// Apply the state named on the command line. Every scene is deterministic: no timer, no
@@ -312,7 +309,7 @@ impl PostinoApp {
                 let last = self.now_utc.timestamp_millis() - 12 * 60 * 1000;
                 self.sync_view = SyncView::Idle { last_sync: Some(last) };
                 self.last_sync = Some(last);
-                self.store_path = Some(PathBuf::from("C:/Users/demo/AppData/Local/Postino/mail.db"));
+                self.store_path = Some(PathBuf::from("Postino/mail.db"));
                 self.show_accounts_dialog = true;
                 self.settings_focus_pending = false;
                 self.status.clear();

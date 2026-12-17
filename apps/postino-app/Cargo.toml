@@ -20,6 +20,7 @@ postino-platform.workspace = true
 postino-store.workspace = true
 postino-sync.workspace = true
 chrono.workspace = true
+directories.workspace = true
 eframe.workspace = true
 egui_extras.workspace = true
 egui-phosphor.workspace = true

@@ -120,14 +120,10 @@ impl Settings {
     }
 }
 
+/// The platform's per-user configuration directory: `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or
+/// `~/.config` on Linux, `~/Library/Application Support` on macOS.
 fn config_dir() -> Option<PathBuf> {
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        return Some(PathBuf::from(appdata));
-    }
-    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-        return Some(PathBuf::from(config));
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
+    directories::BaseDirs::new().map(|directories| directories.config_dir().to_path_buf())
 }
 
 /// `POSTINO_REDUCE_MOTION=1` turns animations off for a session, for people who do not want to

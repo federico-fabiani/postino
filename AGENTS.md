@@ -48,8 +48,11 @@ starting. Do not build a later milestone's features into the current one.
 7. **MCP is opt-in.** It runs only when the user launches `postino mcp`, speaks stdio only, opens
    no port and stops at EOF. Tool failures are readable results, not crashes. Do not register the
    server with an agent or start it from an installer.
-8. **HTML is hostile.** Sanitize on receipt, block remote content by default, never execute
-   JavaScript, and render untrusted mail in a sandbox with no application IPC.
+8. **HTML is hostile.** Store what arrived, bounded, and never trust it downstream: the defence
+   belongs to the renderer, not to ingestion (ADR-0010). No consumer executes script or reaches the
+   network on its own. Every `img` is rewritten to a local scheme and fetched only after an
+   explicit per-message consent, with no cookies, no referrer and a byte cap. Untrusted mail renders
+   in a sandbox with no application IPC and no navigation.
 9. **Honest capabilities.** Do not claim a provider feature the client cannot deliver. IMAP sync,
    server-side filters, auto-reply and recipient-visible avatars have real limits; document them.
 10. **Assets are attributed.** Every font, icon, image and logo has an entry in
@@ -152,7 +155,13 @@ contract that keeps the app from becoming a pile of one-off patches.
 - No handwritten JavaScript or TypeScript in M0. If a webview renderer is added in M5, it is a
   sandboxed viewer, not a second application.
 
-## 7. Windows development note
+## 7. Development hosts
+
+Windows is the packaging target and the host the app ships for. Linux (Fedora) is a supported
+development and test host: both must build, pass `cargo xtask ci` and boot the shell on demo data.
+Everything below is host-specific; do not assume one host's setup on the other.
+
+### Windows
 
 The active Rust host is `x86_64-pc-windows-gnu`. `cargo test` needs `dlltool.exe`; the store builds
 SQLCipher and OpenSSL from source and needs `make` and `perl`. Add MSYS2's MinGW and MSYS2 bin
@@ -173,6 +182,48 @@ shipped payload on the MSVC host with `+crt-static`, because that is the toolcha
 provides and the static CRT removes the MinGW runtime DLLs. `installer\Build-Package.ps1` refuses a
 target that does not match the rustc host, so the two never mix in one payload. `cargo xtask ci`
 prints a clear error when `dlltool`, `make` or `perl` is missing.
+
+### Linux (Fedora)
+
+The distribution toolchain is enough; no `rustup`, no `rust-toolchain.toml`. `rustfmt` and `clippy`
+are separate packages and their version must match `rustc`:
+
+```sh
+sudo dnf install rust cargo rustfmt clippy gcc make perl pkgconf-pkg-config
+cargo xtask ci
+```
+
+- `postino-store` builds SQLCipher and OpenSSL from source here too, so `gcc`, `make` and `perl`
+  are required. The build is the same as on Windows, only faster (warm builds are seconds).
+- The desktop shell runs on Wayland and X11, and its `--screenshot` mode writes the same PNGs the
+  Windows host produces. eframe loads the display libraries with `dlopen`, so no `-devel` packages
+  are needed to build.
+- **The keyring is the freedesktop Secret Service** (`zbus-secret-service-keyring-store`, ADR-0008).
+  KWallet (`kdewallet`), GNOME Keyring and KeePassXC work; the store, the daemon, accounts and a
+  default `postino-app` launch run on real encrypted data. A locked wallet shows the desktop's own
+  unlock prompt: never add a plaintext fallback or a timeout that silently discards the key.
+  From SSH or a headless shell that prompt cannot be answered, so every keyring call waits: unlock
+  the wallet in the desktop session first, or use the isolated `dbus-run-session` recipe below.
+  KWallet only accepts UTF-8 values, so Linux secrets are stored as `b64:` base64 text; keep the
+  `encode_secret`/`decode_secret` pair as the only place that knows the format.
+- Tray and desktop notifications stay Windows-only (ADR-0008). Autostart is the XDG entry
+  `<config>/autostart/postino-daemon.desktop`; deleting the file is the rollback.
+- `installer/*.ps1` and `fuzz/run-windows.ps1` are Windows-only. The Linux security workflow runs
+  the same libFuzzer targets directly.
+- Docker/Podman is not used: there is no container build.
+
+To exercise the real keyring, store and daemon without touching the session wallet:
+
+```sh
+dbus-run-session -- bash -c '
+  export XDG_DATA_HOME=$(mktemp -d) XDG_CONFIG_HOME=$(mktemp -d)
+  eval "$(echo -n test-password | gnome-keyring-daemon --unlock --components=secrets)"
+  cargo run -p postino-cli -- --store /tmp/postino-probe/mail.db info'
+```
+
+`gnome-keyring` is a test-only package (`sudo dnf install gnome-keyring`); it is never started in
+the normal KDE session. `cargo test` never opens a session bus: the platform tests install
+`keyring_core::mock` first.
 
 ## 8. Commits
 

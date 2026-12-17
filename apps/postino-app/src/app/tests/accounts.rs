@@ -90,11 +90,7 @@ fn a_first_run_demo_can_return_to_onboarding_and_settings() {
 #[test]
 fn a_recovery_demo_can_return_to_the_original_store() {
     let mut app = booted_app("demo-return-recovery", Vec::new(), |_| {});
-    app.boot_failure = Some(BootFailure {
-        path: Some(PathBuf::from("C:/Users/demo/AppData/Local/Postino/mail.db")),
-        stage: BootStage::Keyring,
-        reason: "locked".to_owned(),
-    });
+    app.boot_failure = Some(BootFailure { path: Some(PathBuf::from("Postino/mail.db")), stage: BootStage::Keyring, reason: "locked".to_owned() });
     app.onboarding = None;
     app.open_demo();
     assert!(app.demo && app.boot_failure.is_none());
@@ -153,11 +149,7 @@ fn a_store_failure_renders_the_recovery_screen() {
         Engine::empty(),
         None,
         false,
-        Some(BootFailure {
-            path: Some(PathBuf::from("C:/Users/demo/AppData/Local/Postino/mail.db")),
-            stage: BootStage::Keyring,
-            reason: "the keyring is locked".to_owned(),
-        }),
+        Some(BootFailure { path: Some(PathBuf::from("Postino/mail.db")), stage: BootStage::Keyring, reason: "the keyring is locked".to_owned() }),
         Launch::Store(None),
         true,
         Utc::now(),

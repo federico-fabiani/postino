@@ -3,13 +3,13 @@
 //! from the platform, written explicitly, and disabled with a visible reason when it cannot work.
 //!
 //! Reads and writes are behind [`Bridge`] so a headless test can prove what the page would ask for
-//! without a daemon, an OS tray or the registry.
+//! without a daemon, an OS tray or the per-user autostart entry.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use postino_ipc::protocol::method;
-use postino_platform::{Autostart, AutostartStatus, RegistryAutostart, autostart_command};
+use postino_platform::{Autostart, AutostartStatus, SystemAutostart, autostart_command};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon;
@@ -159,8 +159,9 @@ pub trait Bridge: Send {
     fn autostart_set(&mut self, enabled: bool) -> Result<AutostartView, String>;
 }
 
-/// Production bridge: a second IPC connection to the daemon and the real HKCU Run value. Neither
-/// side starts the daemon; when it is absent the rows say so.
+/// Production bridge: a second IPC connection to the daemon and the real per-user autostart entry
+/// (the HKCU Run value on Windows, the XDG `.desktop` file on Linux). Neither side starts the
+/// daemon; when it is absent the rows say so.
 pub struct LiveBridge {
     store: Option<PathBuf>,
     planned_command: Option<String>,
@@ -178,7 +179,7 @@ impl LiveBridge {
         Self {
             store,
             planned_command: planned_command.clone(),
-            autostart: Arc::new(RegistryAutostart::for_current_user(planned_command.unwrap_or_default())),
+            autostart: Arc::new(SystemAutostart::for_current_user(planned_command.unwrap_or_default())),
             link: None,
         }
     }
