@@ -29,6 +29,7 @@ jobs:
         target:
           - mime_parse
           - html_sanitize
+          - html_blocks
           - pgp_mime_detect
           - calendar_parse
     steps:
@@ -38,10 +39,11 @@ jobs:
       - name: Seed the corpus
         run: |
           mkdir -p fuzz/corpus/mime_parse fuzz/corpus/pgp_mime_detect
-          mkdir -p fuzz/corpus/html_sanitize fuzz/corpus/calendar_parse
+          mkdir -p fuzz/corpus/html_sanitize fuzz/corpus/html_blocks fuzz/corpus/calendar_parse
           cp crates/mime/tests/fixtures/*.eml fuzz/corpus/mime_parse/
           cp crates/mime/tests/fixtures/*.eml fuzz/corpus/pgp_mime_detect/
           cp fuzz/seeds/html.html fuzz/corpus/html_sanitize/seed.html
+          cp fuzz/seeds/html.html fuzz/corpus/html_blocks/seed.html
           cp fuzz/seeds/calendar.ics fuzz/corpus/calendar_parse/seed.ics
       - name: Run ${{ matrix.target }}
         env:
@@ -65,6 +67,7 @@ jobs:
         target:
           - mime_parse
           - html_sanitize
+          - html_blocks
           - pgp_mime_detect
           - calendar_parse
     steps:
@@ -80,10 +83,11 @@ jobs:
       - name: Seed the corpus
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force fuzz/corpus/mime_parse, fuzz/corpus/pgp_mime_detect, fuzz/corpus/html_sanitize, fuzz/corpus/calendar_parse | Out-Null
+          New-Item -ItemType Directory -Force fuzz/corpus/mime_parse, fuzz/corpus/pgp_mime_detect, fuzz/corpus/html_sanitize, fuzz/corpus/html_blocks, fuzz/corpus/calendar_parse | Out-Null
           Copy-Item crates/mime/tests/fixtures/*.eml fuzz/corpus/mime_parse/
           Copy-Item crates/mime/tests/fixtures/*.eml fuzz/corpus/pgp_mime_detect/
           Copy-Item fuzz/seeds/html.html fuzz/corpus/html_sanitize/seed.html
+          Copy-Item fuzz/seeds/html.html fuzz/corpus/html_blocks/seed.html
           Copy-Item fuzz/seeds/calendar.ics fuzz/corpus/calendar_parse/seed.ics
       - name: Build and run with MSVC AddressSanitizer
         shell: cmd

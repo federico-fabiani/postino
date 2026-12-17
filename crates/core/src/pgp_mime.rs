@@ -99,7 +99,7 @@ pub struct PgpDecryptResult {
     /// Stored key row id, when the message was decrypted with one.
     pub key_id: Option<String>,
     pub fingerprint: Option<String>,
-    /// Plain text of the decrypted body, already sanitized for HTML and bounded by MIME limits.
+    /// Plain text of the decrypted body, bounded by MIME limits; HTML is returned as it arrived.
     pub text: Option<String>,
     /// Sanitized HTML of the decrypted body. Never written back to the message row or FTS.
     pub html: Option<String>,

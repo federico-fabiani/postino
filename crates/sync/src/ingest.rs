@@ -90,7 +90,7 @@ pub(crate) fn ingest(
         return Ok(None);
     };
     // MIME warnings are the honest record of a body or attachment list that was cut: part limits,
-    // depth limits, truncated bodies, sanitizer strips and blocked remote content all land here.
+    // depth limits, truncated bodies and remote content all land here.
     for warning in &parsed.warnings {
         warnings.push(format!("message {id}: {warning}"));
     }
@@ -154,9 +154,9 @@ pub(crate) fn ingest(
         attachments.push(row);
     }
 
-    // The sanitized HTML no longer contains the remote references, so the parser's count is the only
-    // place the fact exists. Cap it before it reaches the bounded store column and the reading pane;
-    // a hostile message cannot make this overflow or grow without bound.
+    // The stored HTML keeps its remote references, so the count is what marks "this message wants to
+    // load something from the network". Cap it before it reaches the bounded store column and the
+    // reading pane; a hostile message cannot make this overflow or grow without bound.
     let remote_images = u32::try_from(parsed.remote_images_blocked).unwrap_or(u32::MAX).min(store::MAX_REMOTE_IMAGES);
 
     // PGP/MIME is the only received mail whose exact bytes cannot be rebuilt from the parsed row:

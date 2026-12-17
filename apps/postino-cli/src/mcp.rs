@@ -513,9 +513,9 @@ fn resource_templates() -> Value {
             },
             {
                 "uriTemplate": "postino://message/{id}/html",
-                "name": "Message HTML",
-                "description": "The sanitized HTML body of one message; plain-text mail is wrapped in a preformatted block.",
-                "mimeType": "text/html"
+                "name": "Message HTML markup",
+                "description": "The stored HTML body of one message, exactly as received. It is untrusted markup with its remote references intact, so it is served as plain text: never render or fetch it.",
+                "mimeType": "text/plain"
             },
             {
                 "uriTemplate": "postino://thread/{id}",
@@ -600,12 +600,9 @@ fn message_resource(uri: &str, value: &Value, view: ResourceView) -> Result<Valu
             }))
         }
         ResourceView::Html => {
-            let html = message.get("body_html").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
-                let text = message.get("body_text").and_then(Value::as_str).unwrap_or_default();
-                format!("<pre>{}</pre>", escape_html(text))
-            });
+            let html = message.get("body_html").and_then(Value::as_str).unwrap_or_default().to_owned();
             Ok(json!({
-                "contents": [{ "uri": uri, "mimeType": "text/html", "text": html }]
+                "contents": [{ "uri": uri, "mimeType": "text/plain", "text": html }]
             }))
         }
     }
@@ -617,10 +614,6 @@ fn valid_resource_id(id: &str) -> bool {
         && id != "."
         && id != ".."
         && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-}
-
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
 fn tools_call<B: McpBackend + ?Sized>(backend: &mut B, params: &Value, allow_send: bool) -> Result<Value, (i64, String)> {
